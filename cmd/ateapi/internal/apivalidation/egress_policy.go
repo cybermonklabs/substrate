@@ -85,6 +85,11 @@ const (
 	maxRulePortNumbers = 16
 )
 
+// maxTieErrors is how many ties the tie check reports one by one. Rules
+// within the limits can tie on about a million hostname and port pairs, so
+// the rest are only counted.
+const maxTieErrors = 10
+
 // ValidateCustom_EgressPolicy_Rules rejects two rules that tie on a pattern
 // and a port, whatever their protocols: the gateway would have no way to pick
 // one. Defaults are applied before validation, so an http rule left on 80
@@ -99,6 +104,7 @@ func ValidateCustom_EgressPolicy_Rules(_ context.Context, _ operation.Operation,
 		path *field.Path
 	}
 	var errs field.ErrorList
+	ties := 0
 	seen := map[key]match{}
 	for i, rule := range rules {
 		member, patterns, ports := ruleMatchFields(rule)
@@ -117,10 +123,19 @@ func ValidateCustom_EgressPolicy_Rules(_ context.Context, _ operation.Operation,
 				case !ok:
 					seen[k] = match{rule: i, path: path}
 				case prior.rule != i: // a repeat within one rule is reported by the set check
-					errs = append(errs, field.Invalid(path, pattern, fmt.Sprintf("ties with %s on %s", prior.path, port)))
+					ties++
+					if ties <= maxTieErrors {
+						errs = append(errs, field.Invalid(path, pattern, fmt.Sprintf("ties with %s on %s", prior.path, port)))
+					}
+					// Record rule i, so that a repeat of this hostname or port
+					// in the rule is not counted as another tie.
+					seen[k] = match{rule: i, path: prior.path}
 				}
 			}
 		}
+	}
+	if ties > maxTieErrors {
+		errs = append(errs, field.Invalid(p, field.OmitValueType{}, fmt.Sprintf("%d ties in total; only the first %d are listed", ties, maxTieErrors)))
 	}
 	return errs
 }
