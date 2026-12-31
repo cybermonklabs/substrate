@@ -546,6 +546,18 @@ func TestValidateEgressPolicyRules(t *testing.T) {
 			Effects:   &ateapi.HttpRuleEffects{ReplaceHeaders: []*ateapi.CredentialHeader{h}},
 		}}
 	}
+	// wideHTTPRule is an http rule for api.example.com on port 80, filled out
+	// with other hostnames and ports to the given counts.
+	wideHTTPRule := func(hostnames, ports int) *ateapi.EgressRule {
+		r := &ateapi.EgressRule{Http: &ateapi.HttpRule{Hostnames: []string{"api.example.com"}, Ports: portNumbers(80)}}
+		for i := 1; i < hostnames; i++ {
+			r.Http.Hostnames = append(r.Http.Hostnames, fmt.Sprintf("api%d.example.com", i))
+		}
+		for i := 1; i < ports; i++ {
+			r.Http.Ports.Numbers = append(r.Http.Ports.Numbers, int32(8000+i))
+		}
+		return r
+	}
 
 	tests := []struct {
 		name   string
@@ -977,6 +989,22 @@ func TestValidateEgressPolicyRules(t *testing.T) {
 		},
 		want: field.ErrorList{
 			field.Invalid(rules.Index(2).Child("tls_passthrough", "hostnames").Index(0), "*.example.com", `ties with egress_policy.rules[1].https.hostnames[0] on port 443`),
+		},
+	}, {
+		name: "a rule over the hostname limit does not tie",
+		mutate: func(p *ateapi.EgressPolicy) {
+			p.Rules = append(p.Rules, wideHTTPRule(maxRuleHostnames+1, 1))
+		},
+		want: field.ErrorList{
+			field.TooMany(rules.Index(1).Child("http", "hostnames"), maxRuleHostnames+1, maxRuleHostnames).WithOrigin("maxItems"),
+		},
+	}, {
+		name: "a rule over the port limit does not tie",
+		mutate: func(p *ateapi.EgressPolicy) {
+			p.Rules = append(p.Rules, wideHTTPRule(1, maxRulePortNumbers+1))
+		},
+		want: field.ErrorList{
+			field.TooMany(rules.Index(1).Child("http", "ports", "numbers"), maxRulePortNumbers+1, maxRulePortNumbers).WithOrigin("maxItems"),
 		},
 	}, {
 		name: "missing static header",

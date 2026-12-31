@@ -78,6 +78,13 @@ func validateEgressPolicyParentAtespace(actor *ateapi.ObjectRef, policy *ateapi.
 	return nil
 }
 
+// maxRuleHostnames and maxRulePortNumbers are the maxItems limits on a rule's
+// hostnames and Ports.numbers. The tie check skips a rule over either limit.
+const (
+	maxRuleHostnames   = 256
+	maxRulePortNumbers = 16
+)
+
 // ValidateCustom_EgressPolicy_Rules rejects two rules that tie on a pattern
 // and a port, whatever their protocols: the gateway would have no way to pick
 // one. Defaults are applied before validation, so an http rule left on 80
@@ -97,6 +104,9 @@ func ValidateCustom_EgressPolicy_Rules(_ context.Context, _ operation.Operation,
 		member, patterns, ports := ruleMatchFields(rule)
 		if member == "" {
 			continue // handled by the union check
+		}
+		if len(patterns) > maxRuleHostnames || len(ports.GetNumbers()) > maxRulePortNumbers {
+			continue // handled by the maxItems checks
 		}
 		for j, pattern := range patterns {
 			path := p.Index(i).Child(member, "hostnames").Index(j)
