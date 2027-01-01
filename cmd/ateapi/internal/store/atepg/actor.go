@@ -26,7 +26,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func (p *Persistence) CreateActor(ctx context.Context, actor *ateapi.Actor) (*ateapi.Actor, error) {
+func (p *Persistence) CreateActor(ctx context.Context, actor *ateapi.Actor, requestID string) (*ateapi.Actor, error) {
 	atespace := actor.GetMetadata().GetAtespace()
 	name := actor.GetMetadata().GetName()
 
@@ -46,9 +46,9 @@ func (p *Persistence) CreateActor(ctx context.Context, actor *ateapi.Actor) (*at
 	}
 
 	_, err = p.pool.Exec(ctx, `
-		INSERT INTO actors (atespace, name, uid, version, proto)
-		VALUES ($1, $2, $3, $4, $5)`,
-		atespace, name, dbActor.GetMetadata().GetUid(), dbActor.GetMetadata().GetVersion(), protoBytes)
+		INSERT INTO actors (atespace, name, uid, version, proto, create_request_id)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''))`,
+		atespace, name, dbActor.GetMetadata().GetUid(), dbActor.GetMetadata().GetVersion(), protoBytes, requestID)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, store.ErrAlreadyExists
@@ -71,6 +71,25 @@ func (p *Persistence) GetActor(ctx context.Context, actorRef resources.ActorRef)
 			return nil, store.ErrNotFound
 		}
 		return nil, fmt.Errorf("getting actor %s/%s: %w", actorRef.Atespace, actorRef.Name, err)
+	}
+	out := &ateapi.Actor{}
+	if err := unmarshalStored(protoBytes, out); err != nil {
+		return nil, fmt.Errorf("unmarshaling actor: %w", err)
+	}
+	return out, nil
+}
+
+func (p *Persistence) GetActorByRequestID(ctx context.Context, actorRef resources.ActorRef, requestID string) (*ateapi.Actor, error) {
+	var protoBytes []byte
+	err := p.pool.QueryRow(ctx, `
+		SELECT proto FROM actors
+		WHERE atespace = $1 AND name = $2 AND create_request_id = $3`,
+		actorRef.Atespace, actorRef.Name, requestID).Scan(&protoBytes)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, fmt.Errorf("getting actor %s/%s by request ID: %w", actorRef.Atespace, actorRef.Name, err)
 	}
 	out := &ateapi.Actor{}
 	if err := unmarshalStored(protoBytes, out); err != nil {
