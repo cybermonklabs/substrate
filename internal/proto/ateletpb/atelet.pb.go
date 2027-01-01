@@ -2358,7 +2358,12 @@ type WorkloadSpec struct {
 	// +k8s:maxItems=32 # matches the template's volumes bound
 	// +k8s:listType=map
 	// +k8s:listMapKey=name
-	Volumes       []*Volume `protobuf:"bytes,2,rep,name=volumes,proto3" json:"volumes,omitempty"`
+	Volumes []*Volume `protobuf:"bytes,2,rep,name=volumes,proto3" json:"volumes,omitempty"`
+	// user_namespace runs the containers in a user namespace: the template's
+	// `host_users` is `false`.
+	//
+	// +k8s:optional
+	UserNamespace bool `protobuf:"varint,3,opt,name=user_namespace,json=userNamespace,proto3" json:"user_namespace,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2405,6 +2410,13 @@ func (x *WorkloadSpec) GetVolumes() []*Volume {
 		return x.Volumes
 	}
 	return nil
+}
+
+func (x *WorkloadSpec) GetUserNamespace() bool {
+	if x != nil {
+		return x.UserNamespace
+	}
+	return false
 }
 
 type DurableDirVolumeSource struct {
@@ -4799,12 +4811,13 @@ const file_internal_proto_ateletpb_atelet_proto_rawDesc = "" +
 	"\x0eactivation_uid\x18\r \x01(\tR\ractivationUidB\x11\n" +
 	"\x0f_egress_gateway\")\n" +
 	"\rEgressGateway\x12\x18\n" +
-	"\aaddress\x18\x01 \x01(\tR\aaddress\"k\n" +
+	"\aaddress\x18\x01 \x01(\tR\aaddress\"\x92\x01\n" +
 	"\fWorkloadSpec\x121\n" +
 	"\n" +
 	"containers\x18\x01 \x03(\v2\x11.atelet.ContainerR\n" +
 	"containers\x12(\n" +
-	"\avolumes\x18\x02 \x03(\v2\x0e.atelet.VolumeR\avolumes\"\x18\n" +
+	"\avolumes\x18\x02 \x03(\v2\x0e.atelet.VolumeR\avolumes\x12%\n" +
+	"\x0euser_namespace\x18\x03 \x01(\bR\ruserNamespace\"\x18\n" +
 	"\x16DurableDirVolumeSource\"\xc0\x03\n" +
 	"\x14ExternalVolumeSource\x12*\n" +
 	"\x11storage_volume_id\x18\x01 \x01(\tR\x0fstorageVolumeId\x12\x1f\n" +

@@ -84,6 +84,10 @@ var substrateFixtures = []struct {
 		Pool:     "internal/e2e/fixtures/testserver/grpcecho.yaml.tmpl",
 		Template: "internal/e2e/fixtures/testserver/grpcecho-template.yaml.tmpl",
 	}, 1, nil},
+	{SubstrateFixtureManifests{
+		Pool:     "internal/e2e/fixtures/usernamespaces/usernamespaces.yaml.tmpl",
+		Template: "internal/e2e/fixtures/usernamespaces/usernamespaces-templates.yaml.tmpl",
+	}, 2, nil},
 }
 
 // renderPool renders a fixture's pool manifest and strict-decodes its

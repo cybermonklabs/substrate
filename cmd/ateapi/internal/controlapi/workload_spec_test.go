@@ -582,6 +582,31 @@ func TestWorkloadSpecFromActorTemplatePropagatesSecurityContext(t *testing.T) {
 	}
 }
 
+// Only `host_users: false` asks for a user namespace; unset means true, as for
+// the Kubernetes field.
+func TestWorkloadSpecFromActorTemplateUserNamespace(t *testing.T) {
+	for _, tt := range []struct {
+		hostUsers *bool
+		want      bool
+	}{
+		{hostUsers: nil, want: false},
+		{hostUsers: proto.Bool(true), want: false},
+		{hostUsers: proto.Bool(false), want: true},
+	} {
+		got, err := workloadSpecFromActorTemplate(&ateapi.ActorTemplate{
+			Metadata:   &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl"},
+			HostUsers:  tt.hostUsers,
+			Containers: []*ateapi.Container{{Name: "main", Image: "main"}},
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("workloadSpecFromActorTemplate failed: %v", err)
+		}
+		if got.GetUserNamespace() != tt.want {
+			t.Errorf("host_users %v: user_namespace = %v, want %v", tt.hostUsers, got.GetUserNamespace(), tt.want)
+		}
+	}
+}
+
 func TestToAteletResources(t *testing.T) {
 	tests := []struct {
 		name string

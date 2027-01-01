@@ -4160,6 +4160,53 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 	})
 }
 
+// An actor whose template sets host_users: false runs only on a worker that
+// declares support for the field, whether it cold-boots or restores. Its snapshot's own requirements apply when the
+// resume restores memory. A resume under a replaced template restores volumes
+// only, so it drops the snapshot's UserNamespacesCapability and keeps the rest.
+func TestSchedulingConstraints_UserNamespaces(t *testing.T) {
+	const token = resources.UserNamespacesCapability
+	for _, tt := range []struct {
+		name      string
+		hostUsers *bool
+		snapCaps  []string
+		// replaced captures the snapshot under another template, so the
+		// resume restores volumes only.
+		replaced  bool
+		supported []string
+		want      bool
+	}{
+		{name: "host users on a worker without the capability", want: true},
+		{name: "host_users true on a worker without the capability", hostUsers: proto.Bool(true), want: true},
+		{name: "user namespace on a worker without the capability", hostUsers: proto.Bool(false), want: false},
+		{name: "user namespace on a capable worker", hostUsers: proto.Bool(false), supported: []string{token}, want: true},
+		{name: "restore keeps the snapshot's requirement", hostUsers: proto.Bool(false), snapCaps: []string{"cap-a-v1"}, supported: []string{token}, want: false},
+		{name: "restore on a worker with both", hostUsers: proto.Bool(false), snapCaps: []string{"cap-a-v1"}, supported: []string{"cap-a-v1", token}, want: true},
+		{name: "replaced template drops the snapshot's user namespace requirement", hostUsers: proto.Bool(true), snapCaps: []string{token}, replaced: true, want: true},
+		{name: "replaced template on a worker with the snapshot's other requirements", hostUsers: proto.Bool(true), snapCaps: []string{"cap-a-v1", token}, replaced: true, supported: []string{"cap-a-v1"}, want: true},
+		{name: "replaced template still needs the snapshot's other requirements", hostUsers: proto.Bool(true), snapCaps: []string{"cap-a-v1", token}, replaced: true, want: false},
+		{name: "unreplaced template keeps the snapshot's requirement", hostUsers: proto.Bool(true), snapCaps: []string{token}, want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			actor := &ateapi.Actor{Status: &ateapi.ActorStatus{}}
+			if tt.snapCaps != nil {
+				snap := durableMemorySnapshot(t, testSandboxRuntime())
+				snap.Capabilities = &ateapi.SnapshotCapabilities{Required: tt.snapCaps}
+				snap.ActorTemplateUid = "tmpl-uid"
+				if tt.replaced {
+					snap.ActorTemplateUid = "old-tmpl-uid"
+				}
+				actor.Status.Snapshots = []*ateapi.Snapshot{snap}
+			}
+			tmpl := &ateapi.ActorTemplate{Metadata: &ateapi.ResourceMetadata{Uid: "tmpl-uid"}, HostUsers: tt.hostUsers, Containers: []*ateapi.Container{{Name: "main"}}}
+			c := schedulingConstraints(actor, tmpl)
+			if got := c.RequiredCapabilities.SatisfiedBy(tt.supported); got != tt.want {
+				t.Errorf("requirement satisfied by %v = %v, want %v", tt.supported, got, tt.want)
+			}
+		})
+	}
+}
+
 type staticFleet []*ateapi.Worker
 
 func (f staticFleet) Workers() ([]*ateapi.Worker, error) { return f, nil }

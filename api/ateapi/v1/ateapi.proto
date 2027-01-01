@@ -1746,6 +1746,30 @@ message ActorTemplate {
   EgressPolicyTemplate golden_egress_policy = 9
       [ (field).preview_gate.name = "GoldenEgressPolicy" ];
 
+  // host_users selects whether the containers run with the sandbox kernel's
+  // own user IDs (`true`, the default when unset) or in a user namespace
+  // (`false`), like the Kubernetes Pod field `hostUsers`.
+  //
+  // With `false`, each container gets a `/sys/fs/cgroup` mount, which a
+  // container runtime nested in it, such as rootless Docker's, needs. On
+  // microVM the mount is read-only. On gVisor, runsc mounts the Sentry's own
+  // cgroup controllers there, and they stay writable.
+  //
+  // On microVM, each container also gets a new user namespace in the guest.
+  // Each of these namespaces maps user and group IDs 0 to 4294836223 to the
+  // guest kernel's IDs from 65536 up. Root in a container then holds its
+  // capabilities over the container's own namespaces only, not over guest
+  // kernel settings such as `core_pattern`. The files of the containers and
+  // their volumes show the owners the node records, and the range covers the
+  // subordinate IDs that rootless tools read from `/etc/subuid` and
+  // `/etc/subgid`. On gVisor, the containers keep the Sentry's user
+  // namespace: the Sentry is the actor's own kernel and has no such settings.
+  //
+  // +k8s:ifDisabled(UserNamespaces)=+k8s:forbidden
+  // +k8s:optional
+  optional bool host_users = 10
+      [ (field).preview_gate.name = "UserNamespaces" ];
+
   // +k8s:optional
   ActorTemplateStatus status = 7;
 }

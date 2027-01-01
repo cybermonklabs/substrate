@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"os"
+	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -57,6 +58,9 @@ const (
 // the kernel — rather than reading back the OCI spec atelet wrote — is the whole
 // point: it is what proves the sandbox actually applied the requested set.
 const procStatus = "/proc/self/status"
+
+// usernsChild is the argument that makes the probe print its uid_map and exit.
+const usernsChild = "userns-child"
 
 // capabilityNames maps a capability's bit position to its name, unprefixed to
 // match how an ActorTemplate spells them. Indexed by value, so order is fixed
@@ -331,6 +335,25 @@ func writefile(w http.ResponseWriter, r *http.Request) {
 		resp["error"] = err.Error()
 	} else {
 		resp["ok"] = "true"
+	}
+	writeJSON(w, resp)
+}
+
+// userns starts the probe in a new user namespace, its own user and group
+// mapped to root there, and returns the child's /proc/self/uid_map. A nested
+// container runtime, such as rootless Docker, needs one.
+func userns(w http.ResponseWriter, _ *http.Request) {
+	resp := map[string]string{}
+	cmd := exec.Command("/proc/self/exe", usernsChild)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Geteuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getegid(), Size: 1}},
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		resp["error"] = fmt.Sprintf("%v: %s", err, out)
+	} else {
+		resp["uidMap"] = string(out)
 	}
 	writeJSON(w, resp)
 }
@@ -790,6 +813,18 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == usernsChild {
+		b, err := os.ReadFile("/proc/self/uid_map")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if _, err := os.Stdout.Write(b); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	healthz := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
 	if url := os.Getenv(bootFetchURLEnv); url != "" {
 		booted, err := os.ReadFile(identityFile)
@@ -820,6 +855,7 @@ func main() {
 	mux.HandleFunc("/netinfo", netinfo)
 	mux.HandleFunc("/readfile", readfile)
 	mux.HandleFunc("/writefile", writefile)
+	mux.HandleFunc("/userns", userns)
 	mux.HandleFunc("/lookup", lookup)
 	mux.HandleFunc("/stat", stat)
 	mux.HandleFunc("/resources", resources)

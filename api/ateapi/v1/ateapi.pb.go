@@ -3857,6 +3857,28 @@ type ActorTemplate struct {
 	// +k8s:ifDisabled(GoldenEgressPolicy)=+k8s:forbidden
 	// +k8s:optional
 	GoldenEgressPolicy *EgressPolicyTemplate `protobuf:"bytes,9,opt,name=golden_egress_policy,json=goldenEgressPolicy,proto3" json:"golden_egress_policy,omitempty"`
+	// host_users selects whether the containers run with the sandbox kernel's
+	// own user IDs (`true`, the default when unset) or in a user namespace
+	// (`false`), like the Kubernetes Pod field `hostUsers`.
+	//
+	// With `false`, each container gets a `/sys/fs/cgroup` mount, which a
+	// container runtime nested in it, such as rootless Docker's, needs. On
+	// microVM the mount is read-only. On gVisor, runsc mounts the Sentry's own
+	// cgroup controllers there, and they stay writable.
+	//
+	// On microVM, each container also gets a new user namespace in the guest.
+	// Each of these namespaces maps user and group IDs 0 to 4294836223 to the
+	// guest kernel's IDs from 65536 up. Root in a container then holds its
+	// capabilities over the container's own namespaces only, not over guest
+	// kernel settings such as `core_pattern`. The files of the containers and
+	// their volumes show the owners the node records, and the range covers the
+	// subordinate IDs that rootless tools read from `/etc/subuid` and
+	// `/etc/subgid`. On gVisor, the containers keep the Sentry's user
+	// namespace: the Sentry is the actor's own kernel and has no such settings.
+	//
+	// +k8s:ifDisabled(UserNamespaces)=+k8s:forbidden
+	// +k8s:optional
+	HostUsers *bool `protobuf:"varint,10,opt,name=host_users,json=hostUsers,proto3,oneof" json:"host_users,omitempty"`
 	// +k8s:optional
 	Status        *ActorTemplateStatus `protobuf:"bytes,7,opt,name=status,proto3" json:"status,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -3940,6 +3962,13 @@ func (x *ActorTemplate) GetGoldenEgressPolicy() *EgressPolicyTemplate {
 		return x.GoldenEgressPolicy
 	}
 	return nil
+}
+
+func (x *ActorTemplate) GetHostUsers() bool {
+	if x != nil && x.HostUsers != nil {
+		return *x.HostUsers
+	}
+	return false
 }
 
 func (x *ActorTemplate) GetStatus() *ActorTemplateStatus {
@@ -13398,7 +13427,7 @@ const file_api_ateapi_v1_ateapi_proto_rawDesc = "" +
 	"\bmetadata\x18\x01 \x01(\v2%.substrate.ateapi.v1.ResourceMetadataR\bmetadata:\x11\x82\xb5\x18\r\x18\x02\"\tAtespaces\";\n" +
 	"\tObjectRef\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\xfb\x04\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"\xc6\x05\n" +
 	"\rActorTemplate\x12A\n" +
 	"\bmetadata\x18\x01 \x01(\v2%.substrate.ateapi.v1.ResourceMetadataR\bmetadata\x12F\n" +
 	"\x0fworker_selector\x18\x02 \x01(\v2\x1d.substrate.ateapi.v1.SelectorR\x0eworkerSelector\x12>\n" +
@@ -13410,8 +13439,14 @@ const file_api_ateapi_v1_ateapi_proto_rawDesc = "" +
 	"\tresources\x18\x06 \x01(\v2).substrate.ateapi.v1.ResourceRequirementsR\tresources\x12w\n" +
 	"\x14golden_egress_policy\x18\t \x01(\v2).substrate.ateapi.v1.EgressPolicyTemplateB\x1a\x82\xb5\x18\x16\n" +
 	"\x14\n" +
-	"\x12GoldenEgressPolicyR\x12goldenEgressPolicy\x12@\n" +
-	"\x06status\x18\a \x01(\v2(.substrate.ateapi.v1.ActorTemplateStatusR\x06status:\x16\x82\xb5\x18\x12\x18\x01\"\x0eActorTemplates\"N\n" +
+	"\x12GoldenEgressPolicyR\x12goldenEgressPolicy\x12:\n" +
+	"\n" +
+	"host_users\x18\n" +
+	" \x01(\bB\x16\x82\xb5\x18\x12\n" +
+	"\x10\n" +
+	"\x0eUserNamespacesH\x00R\thostUsers\x88\x01\x01\x12@\n" +
+	"\x06status\x18\a \x01(\v2(.substrate.ateapi.v1.ActorTemplateStatusR\x06status:\x16\x82\xb5\x18\x12\x18\x01\"\x0eActorTemplatesB\r\n" +
+	"\v_host_users\"N\n" +
 	"\x14ResourceRequirements\x126\n" +
 	"\x06limits\x18\x01 \x01(\v2\x1e.substrate.ateapi.v1.ResourcesR\x06limits\"U\n" +
 	"\tResources\x12%\n" +
@@ -14725,6 +14760,7 @@ func file_api_ateapi_v1_ateapi_proto_init() {
 	if File_api_ateapi_v1_ateapi_proto != nil {
 		return
 	}
+	file_api_ateapi_v1_ateapi_proto_msgTypes[37].OneofWrappers = []any{}
 	file_api_ateapi_v1_ateapi_proto_msgTypes[45].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
