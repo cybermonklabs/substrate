@@ -1,0 +1,60 @@
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package scheduling
+
+import (
+	"slices"
+
+	"go.ate.dev/substrate/api/ateapi/v1"
+	"go.ate.dev/substrate/cmd/ateapi/internal/capabilities"
+)
+
+// CapabilityRequirement is the set of snapshot capabilities a worker's sandbox
+// class must advertise to restore a snapshot. Prepared once per Schedule so
+// Applies does no allocation on the hot path. The zero value requires nothing.
+type CapabilityRequirement struct {
+	required []string
+}
+
+// NewCapabilityRequirement normalizes tokens into a CapabilityRequirement.
+// An empty slice produces an empty requirement that every worker satisfies.
+func NewCapabilityRequirement(tokens []string) CapabilityRequirement {
+	return CapabilityRequirement{required: capabilities.Normalize(tokens)}
+}
+
+// Empty reports whether no capabilities are required.
+func (r CapabilityRequirement) Empty() bool {
+	return len(r.required) == 0
+}
+
+// SatisfiedBy reports whether every required capability is present in one of
+// the supported sets. The sets are bounded by API validation (at most 64
+// entries each), so the scan allocates nothing.
+func (r CapabilityRequirement) SatisfiedBy(supported ...[]string) bool {
+	for _, req := range r.required {
+		if !slices.ContainsFunc(supported, func(s []string) bool { return slices.Contains(s, req) }) {
+			return false
+		}
+	}
+	return true
+}
+
+// RuntimeMatches reports whether every required capability is declared on c,
+// a worker's sandbox class entry, which covers each of its runtimes, or on
+// rt, the runtime of c the actor starts or restores under. An empty
+// requirement matches every runtime.
+func (r CapabilityRequirement) RuntimeMatches(c *ateapi.WorkerSandboxClass, rt *ateapi.WorkerSandboxRuntime) bool {
+	return r.SatisfiedBy(c.GetDeclaredCapabilities().GetSupported(), rt.GetCapabilities().GetSupported())
+}

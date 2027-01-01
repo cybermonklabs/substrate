@@ -535,6 +535,11 @@ func TestWorkloadSpecFromActorTemplatePropagatesSecurityContext(t *testing.T) {
 				Image:           "fifth",
 				SecurityContext: &ateapi.SecurityContext{RunAsUser: proto.Int32(0)},
 			},
+			{
+				Name:            "unmasked",
+				Image:           "sixth",
+				SecurityContext: &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED},
+			},
 		},
 	}, nil, nil)
 	if err != nil {
@@ -575,10 +580,40 @@ func TestWorkloadSpecFromActorTemplatePropagatesSecurityContext(t *testing.T) {
 				Image:           "fifth",
 				SecurityContext: &ateletpb.SecurityContext{RunAsUser: proto.Int32(0)},
 			},
+			{
+				Name:            "unmasked",
+				Image:           "sixth",
+				SecurityContext: &ateletpb.SecurityContext{ProcMount: ateletpb.ProcMountType_PROC_MOUNT_TYPE_UNMASKED},
+			},
 		},
 	}
 	if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
 		t.Errorf("WorkloadSpec mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// Only `host_users: false` asks for a user namespace; unset means true, as for
+// the Kubernetes field.
+func TestWorkloadSpecFromActorTemplateUserNamespace(t *testing.T) {
+	for _, tt := range []struct {
+		hostUsers *bool
+		want      bool
+	}{
+		{hostUsers: nil, want: false},
+		{hostUsers: proto.Bool(true), want: false},
+		{hostUsers: proto.Bool(false), want: true},
+	} {
+		got, err := workloadSpecFromActorTemplate(&ateapi.ActorTemplate{
+			Metadata:   &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl"},
+			HostUsers:  tt.hostUsers,
+			Containers: []*ateapi.Container{{Name: "main", Image: "main"}},
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("workloadSpecFromActorTemplate failed: %v", err)
+		}
+		if got.GetUserNamespace() != tt.want {
+			t.Errorf("host_users %v: user_namespace = %v, want %v", tt.hostUsers, got.GetUserNamespace(), tt.want)
+		}
 	}
 }
 
@@ -660,5 +695,25 @@ func TestWorkloadSpecFromActorTemplatePropagatesResources(t *testing.T) {
 	}
 	if r := got.GetContainers()[1].GetResources(); r != nil {
 		t.Errorf("unlimited container Resources = %v, want nil", r)
+	}
+}
+
+// A container's devices reach atelet, and a container without any sends none.
+func TestWorkloadSpecFromActorTemplatePropagatesDevices(t *testing.T) {
+	got, err := workloadSpecFromActorTemplate(&ateapi.ActorTemplate{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl-devices"},
+		Containers: []*ateapi.Container{
+			{Name: "devices", Image: "main", Devices: []string{"/dev/net/tun", "/dev/fuse"}},
+			{Name: "plain", Image: "main"},
+		},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("workloadSpecFromActorTemplate failed: %v", err)
+	}
+	if diff := cmp.Diff([]string{"/dev/net/tun", "/dev/fuse"}, got.GetContainers()[0].GetDevices()); diff != "" {
+		t.Errorf("devices mismatch (-want +got):\n%s", diff)
+	}
+	if got := got.GetContainers()[1].GetDevices(); got != nil {
+		t.Errorf("plain container devices = %v, want nil", got)
 	}
 }

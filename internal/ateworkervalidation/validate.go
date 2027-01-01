@@ -85,11 +85,20 @@ func ValidateCustom_VolumeMount_MountPath(_ context.Context, _ operation.Operati
 	return resources.ValidateMountPath(fldPath, *value)
 }
 
+// ValidateCustom_ContainerSpec_Devices accepts only the device paths atelet
+// accepts, shared through internal/resources.
+func ValidateCustom_ContainerSpec_Devices(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ []string) field.ErrorList {
+	return resources.ValidateDevices(fldPath, value)
+}
+
 // ValidateCustom_Container holds a container's mount paths unique and
 // non-nesting across its four mount lists, as atelet does for its single
 // list: volumes cannot mount onto other volumes. A repeat within one list is
-// the list key's finding and is not reported again here.
-func ValidateCustom_Container(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *ateworkerpb.Container) field.ErrorList {
+// the list key's finding and is not reported again here. It also applies
+// ContainerSpec's rules to container_spec, which the declarative rules treat
+// as opaque: atelet derives most of it, but it passes devices through from
+// the template.
+func ValidateCustom_Container(ctx context.Context, op operation.Operation, fldPath *field.Path, value, _ *ateworkerpb.Container) field.ErrorList {
 	type mount struct {
 		path, list string
 		fld        *field.Path
@@ -112,6 +121,9 @@ func ValidateCustom_Container(_ context.Context, _ operation.Operation, fldPath 
 	}
 
 	var errs field.ErrorList
+	if spec := value.GetContainerSpec(); spec != nil {
+		errs = append(errs, Validate_ContainerSpec(ctx, op, fldPath.Child("container_spec"), spec, nil)...)
+	}
 	firstList := make(map[string]string, len(mounts))
 	paths := make([]string, len(mounts))
 	for i, m := range mounts {

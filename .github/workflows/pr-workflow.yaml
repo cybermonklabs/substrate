@@ -424,12 +424,14 @@ jobs:
       run: hack/setup-e2e-egress-ca-bundle-kind.sh
     - name: Run E2E tests (${{ matrix.sandbox }})
       # E2E_SANDBOX_CLASS repoints every fixture at its micro-VM variant (see
-      # internal/e2e/sandbox.go). Empty selects gVisor.
+      # internal/e2e/sandbox.go). Empty selects gVisor. The stock Kata guest
+      # cannot create a container in a user namespace, so the default
+      # SandboxConfig does not list user-namespaces-v1.
       env:
         E2E_SANDBOX_CLASS: ${{ matrix.sandbox == 'microvm' && 'microvm' || '' }}
         E2E_PARALLELISM: 8
         E2E_JUNIT_FILE: ${{ github.workspace }}/_artifacts/${{ env.LANE }}.xml
-      run: hack/run-e2e-kind.sh -args --no-color --preview="${ATE_PREVIEW}"
+      run: hack/run-e2e-kind.sh -args --no-color --preview="${ATE_PREVIEW}" --microvm-guest-user-namespaces=false
     # The lane must have reported tests; a `-run` filter that stops matching
     # otherwise leaves it green and empty. run-e2e.sh registers the lane in the
     # manifest, and refuses to run in CI without E2E_JUNIT_FILE.

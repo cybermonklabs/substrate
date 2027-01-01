@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -25,6 +26,7 @@ import (
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/resources"
 )
 
 // Every RPC with a request body rejects an empty one before touching any
@@ -109,4 +111,27 @@ func validRunRequest() *ateworkerpb.RunWorkloadRequest {
 
 func validRestoreRequest() *ateworkerpb.RestoreWorkloadRequest {
 	return &ateworkerpb.RestoreWorkloadRequest{Atespace: testActor.Ref.Atespace, ActorName: testActor.Ref.Name, ActorUid: testActor.UID, Spec: testSpec(), ActorDirs: testDirs(), Fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY}
+}
+
+// A memory snapshot taken in a user namespace restores only under a runtime
+// that declares user namespaces. Lower fidelities cold-start the guest, and need
+// nothing more than the template asks for.
+func TestCheckpointResponse(t *testing.T) {
+	for _, fidelity := range []ateworkerpb.SnapshotFidelity{
+		ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+		ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
+	} {
+		for _, userNamespace := range []bool{false, true} {
+			req := &ateworkerpb.CheckpointWorkloadRequest{Fidelity: fidelity, Spec: &ateworkerpb.WorkloadSpec{UserNamespace: userNamespace}}
+			resp := checkpointResponse(req, []string{"mem"}, []string{"data"})
+			want := userNamespace && fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
+			if got := slices.Contains(resp.GetCapabilities().GetRequired(), resources.UserNamespacesCapability); got != want {
+				t.Errorf("%v, user namespace %v: requires %s = %v, want %v", fidelity, userNamespace, resources.UserNamespacesCapability, got, want)
+			}
+			if !slices.Equal(resp.GetSnapshotFiles(), []string{"mem"}) || !slices.Equal(resp.GetDataSnapshotFiles(), []string{"data"}) {
+				t.Errorf("%v, user namespace %v: files %v and %v, want [mem] and [data]", fidelity, userNamespace, resp.GetSnapshotFiles(), resp.GetDataSnapshotFiles())
+			}
+		}
+	}
 }

@@ -82,6 +82,9 @@ type Requirement struct {
 	// worker satisfies.
 	cpuFeatures    featureMask
 	badCPUFeatures bool
+	// usable, when set, is a test each runtime the actor runs under must
+	// pass. See Where.
+	usable func(*ateapi.WorkerSandboxClass, *ateapi.WorkerSandboxRuntime) bool
 }
 
 // NewRequirement prepares snap for matching. A nil snap requires nothing.
@@ -89,6 +92,21 @@ func NewRequirement(snap *ateapi.ActorSandboxRuntime) Requirement {
 	r := compatRequirement(snap.GetVersion())
 	r.snap = snap
 	return r
+}
+
+// Where returns r limited to the worker runtimes usable accepts. usable gets
+// each runtime with the sandbox class entry that holds it. A runtime it
+// rejects neither restores the snapshot nor cold-boots the actor, so
+// BestRuntime moves on to the next runtime in order.
+func (r Requirement) Where(usable func(class *ateapi.WorkerSandboxClass, rt *ateapi.WorkerSandboxRuntime) bool) Requirement {
+	r.usable = usable
+	return r
+}
+
+// allows reports whether the actor may run under rt, a runtime of class entry
+// c: true unless Where set a test that rt fails.
+func (r Requirement) allows(c *ateapi.WorkerSandboxClass, rt *ateapi.WorkerSandboxRuntime) bool {
+	return r.usable == nil || r.usable(c, rt)
 }
 
 func compatRequirement(compat *ateapi.VersionedSandboxCompat) Requirement {
@@ -194,17 +212,19 @@ func runtimeOf(class string, compat *ateapi.VersionedSandboxCompat) *ateapi.Acto
 
 // BestRuntime returns the runtime from status that restores the most of the
 // snapshot, and that fidelity: in the worker's entry for the snapshot's class,
-// DefaultRuntime first, then RestorableRuntimes in order for
-// SNAPSHOT_FIDELITY_MEMORY. When no runtime matches at MEMORY, a worker of the
-// snapshot's class can cold-boot the snapshot without memory on DefaultRuntime
-// at SNAPSHOT_FIDELITY_ROOTFS. Returns nil and SNAPSHOT_FIDELITY_UNSPECIFIED
-// if the worker does not run that class. A zero Requirement imposes no runtime
+// the first of DefaultRuntime, then RestorableRuntimes in order, that matches
+// and that Where allows, for SNAPSHOT_FIDELITY_MEMORY. When none does, a
+// worker of the snapshot's class can cold-boot the snapshot without memory on
+// DefaultRuntime at SNAPSHOT_FIDELITY_ROOTFS, if Where allows DefaultRuntime.
+// Otherwise, or if the worker does not run that class, it returns nil and
+// SNAPSHOT_FIDELITY_UNSPECIFIED. A requirement of nothing imposes no runtime
 // constraint: it returns DefaultRuntime at SNAPSHOT_FIDELITY_MEMORY, or nil
-// and SNAPSHOT_FIDELITY_UNSPECIFIED before the worker has registered.
+// and SNAPSHOT_FIDELITY_UNSPECIFIED before the worker has registered or when
+// Where rejects DefaultRuntime.
 func (r Requirement) BestRuntime(status *ateapi.WorkerStatus) (*ateapi.WorkerSandboxRuntime, ateapi.SnapshotFidelity) {
 	if r.snap == nil {
 		classes := status.GetSandboxClasses()
-		if len(classes) == 0 {
+		if len(classes) == 0 || !r.allows(classes[0], classes[0].GetDefaultRuntime()) {
 			return nil, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED
 		}
 		return classes[0].GetDefaultRuntime(), ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
@@ -214,21 +234,25 @@ func (r Requirement) BestRuntime(status *ateapi.WorkerStatus) (*ateapi.WorkerSan
 		return nil, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED
 	}
 	def := c.GetDefaultRuntime()
-	if r.matchesCompat(def.GetVersion()) {
+	if r.matchesCompat(def.GetVersion()) && r.allows(c, def) {
 		return def, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
 	}
 	for _, rt := range c.GetRestorableRuntimes() {
-		if r.matchesCompat(rt.GetVersion()) {
+		if r.matchesCompat(rt.GetVersion()) && r.allows(c, rt) {
 			return rt, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
 		}
+	}
+	if !r.allows(c, def) {
+		return nil, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED
 	}
 	return def, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS
 }
 
 // matchingRuntime returns the runtime from status that can restore the
-// snapshot with memory state: DefaultRuntime first, then RestorableRuntimes in
-// order. nil if the worker does not run that class or nothing in its entry
-// matches. Only for a requirement of something.
+// snapshot with memory state: the first of DefaultRuntime, then
+// RestorableRuntimes in order, that matches and that Where allows. nil if the
+// worker does not run that class or nothing in its entry qualifies. Only for
+// a requirement of something.
 func (r Requirement) matchingRuntime(status *ateapi.WorkerStatus) *ateapi.WorkerSandboxRuntime {
 	rt, fidelity := r.BestRuntime(status)
 	if fidelity != ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
@@ -257,9 +281,10 @@ func (r Requirement) WorkerMatches(status *ateapi.WorkerStatus) bool {
 	return r.snap == nil || r.matchingRuntime(status) != nil
 }
 
-// WorkerRuntimeFor returns the worker's runtime that RuntimeFor stamps, as the
-// worker reported it, or nil when the worker has not registered or does not
-// run the snapshot's class.
+// WorkerRuntimeFor returns the runtime BestRuntime picks, as the worker
+// reported it, or nil when the worker has not registered, does not run the
+// snapshot's class, or has no runtime that Where allows. For a worker
+// BestRuntime accepts, this is the runtime RuntimeFor stamps.
 func (r Requirement) WorkerRuntimeFor(status *ateapi.WorkerStatus) *ateapi.WorkerSandboxRuntime {
 	rt, _ := r.BestRuntime(status)
 	return rt
@@ -267,9 +292,10 @@ func (r Requirement) WorkerRuntimeFor(status *ateapi.WorkerStatus) *ateapi.Worke
 
 // RuntimeFor returns the runtime a worker with status runs an actor under
 // whose snapshot is stamped with the required runtime: the matching runtime
-// when it can restore the snapshot, else the ColdBootRuntime the guest boots
-// fresh under. This is what an assignment records and what the actor's next
-// checkpoint is stamped with.
+// that Where allows when one can restore the snapshot, else the
+// ColdBootRuntime the guest boots fresh under. For a worker BestRuntime
+// accepts, this is the runtime BestRuntime picks. This is what an assignment
+// records and what the actor's next checkpoint is stamped with.
 func (r Requirement) RuntimeFor(status *ateapi.WorkerStatus) *ateapi.ActorSandboxRuntime {
 	if rt := r.MatchingRuntime(status); rt != nil {
 		return rt

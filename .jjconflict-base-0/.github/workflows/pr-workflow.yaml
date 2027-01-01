@@ -1,0 +1,481 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: pr-workflow
+on:
+  pull_request:
+  merge_group:
+  # Called by ci.yaml for post-merge and scheduled runs.
+  workflow_call:
+# Nothing here writes to the repository: the jobs check the tree out, build it,
+# and run it in a throwaway cluster.
+permissions:
+  contents: read
+# Superseded pushes to a pull request are cancelled; every commit that lands on
+# main or a release branch still gets its own full run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# Caches are only saved from main. PRs and the merge queue restore main's
+# caches and save nothing, their entries are only visible to their own ref and
+# would evict main's under the 10GB repo limit.
+jobs:
+  run-tests:
+    runs-on: ubuntu-latest
+    # A bound well clear of the observed runtime. Without one the platform
+    # default applies, and a wedged step burns a free-tier slot for six hours.
+    timeout-minutes: 45
+    env:
+      # Where each runner writes its JUnit. Every invocation needs its own file;
+      # a shared path means the last writer wins.
+      ARTIFACTS: ${{ github.workspace }}/_artifacts
+    steps:
+    - name: Checkout
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      with:
+        fetch-depth: 0
+    - name: Configure Docker Hub mirror
+      run: .github/scripts/configure-docker-mirror.sh
+    - name: Setup Go
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version-file: 'go.mod'
+        # setup-go saves from any ref, and only when go.sum changes
+        cache: false
+    - name: Restore Go build cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: unit-go-${{ runner.os }}-${{ github.sha }}
+        restore-keys: unit-go-${{ runner.os }}-
+    # we only test on amd64, make sure everything still builds for arm64
+    - name: build for arm64
+      run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./...
+    # gotestsum wraps go test to emit JUnit and the go test -json stream.
+    # the log only gets a line per package and failed test output, the full
+    # output is in the uploaded json
+    # NOTE: no -v with gotestsum, it replaces the -test.v=test2json that -json
+    # sets, which marks t.Error output for the failure report below
+    - name: unit tests
+      run: |
+        go -C tools/junittool run . register "${ARTIFACTS}/unit.xml"
+        hack/run-tool.sh gotestsum --junitfile "${ARTIFACTS}/unit.xml" \
+          --jsonfile "${ARTIFACTS}/unit.json" \
+          --format pkgname-and-test-fails --format-hide-empty-pkg \
+          -- -race ./...
+    # tools/apitool has its own module so we need to run it explicitly.
+    # run-tool.sh resolves the repo root itself, so it works from the subdir.
+    - name: apitool tests
+      working-directory: tools/apitool
+      run: |
+        go -C ../junittool run . register "${ARTIFACTS}/apitool.xml"
+        ../../hack/run-tool.sh gotestsum --junitfile "${ARTIFACTS}/apitool.xml" \
+          --jsonfile "${ARTIFACTS}/apitool.json" \
+          --format pkgname-and-test-fails --format-hide-empty-pkg \
+          -- -race ./...
+    # tools/junittool has its own module too
+    - name: junittool tests
+      working-directory: tools/junittool
+      run: |
+        go run . register "${ARTIFACTS}/junittool.xml"
+        ../../hack/run-tool.sh gotestsum --junitfile "${ARTIFACTS}/junittool.xml" \
+          --jsonfile "${ARTIFACTS}/junittool.json" \
+          --format pkgname-and-test-fails --format-hide-empty-pkg \
+          -- -race ./...
+    - name: Restore cargo cache
+      id: cargo-cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          cmd/dataplane/envoy/dynamic-modules/target
+        key: cargo-${{ runner.os }}-${{ hashFiles('cmd/dataplane/envoy/dynamic-modules/Cargo.lock') }}
+        restore-keys: cargo-${{ runner.os }}-
+    # the runner image already has clang and libclang, apt-get can stall for minutes
+    - name: dynamic module tests
+      run: |
+        if ! compgen -G '/usr/lib/llvm-*/lib/libclang-*.so.*' >/dev/null || ! command -v clang >/dev/null; then
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang libclang-dev
+        fi
+        hack/test-dynamic-modules.sh
+    - name: Save cargo cache
+      if: ${{ github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          cmd/dataplane/envoy/dynamic-modules/target
+        key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+    # Root-gated tests (overlay mounts, whiteout mknod, trusted.* xattrs, ...)
+    # skip for the unprivileged runner user above; rerun the packages that
+    # contain them (any test importing internal/roottest) under sudo.
+    - name: benchmarking python tests
+      run: hack/test-benchmarking-python.sh
+    - name: Verify goldens
+      run: hack/verify-goldens.sh
+    - name: root-gated tests
+      env:
+        ROOT_JUNIT_FILE: ${{ github.workspace }}/_artifacts/root.xml
+      run: hack/run-root-tests.sh -race
+    # An exit code cannot distinguish "all passed" from "none ran". A registered
+    # file that was never written fails too.
+    - name: Require tests to have run
+      if: always()
+      run: go -C tools/junittool run . verify -manifest "${ARTIFACTS}/expected-junit.txt"
+    # list each failed test and its error in the job summary and as annotations
+    - name: Summarize test failures
+      if: always()
+      run: go -C tools/junittool run . report "${ARTIFACTS}"
+    - name: Upload test results
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: test-results-unit
+        path: ${{ env.ARTIFACTS }}
+        if-no-files-found: error
+    - name: Save Go build cache
+      if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: unit-go-${{ runner.os }}-${{ github.sha }}
+  # Separate from run-tests so the two run in parallel.
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      with:
+        # proto-breaking.sh compares against a release tag.
+        fetch-depth: 0
+    - name: Configure Docker Hub mirror
+      run: .github/scripts/configure-docker-mirror.sh
+    - name: Setup Go
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version-file: 'go.mod'
+        cache: false
+    # the tools verify builds (go tool -n) and golangci-lint results
+    - name: Restore Go build cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/.cache/golangci-lint
+          ~/go/pkg/mod
+        key: verify-go-${{ runner.os }}-${{ github.sha }}
+        restore-keys: verify-go-${{ runner.os }}-
+    - name: verify
+      run: hack/verify-all.sh
+    - name: Save Go build cache
+      if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/.cache/golangci-lint
+          ~/go/pkg/mod
+        key: verify-go-${{ runner.os }}-${{ github.sha }}
+  verify-migrations:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Checkout
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      with:
+        fetch-depth: 0
+    # A merge group has no base_ref. It exposes the base branch as refs/heads/<branch>.
+    - name: Verify immutable PostgreSQL migrations
+      env:
+        BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref }}
+      run: hack/verify/postgresql-migrations.sh "origin/${BASE_REF#refs/heads/}"
+  # Skips the e2e lanes when a pull request or merge group only changes the
+  # paths listed under "Docs-only changes" in CONTRIBUTING.md.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+    - name: Checkout
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      with:
+        fetch-depth: 0
+    - name: Detect code changes
+      id: diff
+      env:
+        BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref }}
+      run: .github/scripts/pr-workflow/detect-code-change.sh "${BASE_REF:+origin/${BASE_REF#refs/heads/}}"
+  # Free x86-64 ubuntu-latest runners expose /dev/kvm (with a udev rule), so
+  # create-kind-cluster.sh mounts it and the micro-VM (kata + cloud-hypervisor)
+  # sandbox class works alongside gVisor.
+  #
+  # Each matrix entry is an independent job on a fresh cluster, so the steps
+  # below are written once and run for every dataplane, sandbox class and
+  # preview mode. The e2e-test job below reports the required checks.
+  e2e:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: >-
+      ${{ format('e2e ({0}, {1}{2}{3})', matrix.dataplane, matrix.sandbox,
+        matrix.ip_family != 'ipv4' && format(', {0}', matrix.ip_family) || '',
+        matrix.preview == 'on' && ', preview' || '') }}
+    runs-on: ubuntu-latest
+    # Cluster bring-up, image builds and one lane; generous, but far short of
+    # the six-hour platform default a hung lane would otherwise consume.
+    timeout-minutes: 60
+    # AgentGateway lanes run non-blocking until they stabilize.
+    continue-on-error: ${{ matrix.dataplane == 'agentgateway' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # AgentGateway runs pre-submit only for release-* branches. Everywhere
+        # else it runs post-merge (push to main or release-*) and on the weekly schedule.
+        dataplane: >-
+          ${{ fromJSON(
+            (
+              (github.event_name != 'pull_request' && github.event_name != 'merge_group')
+              || startsWith(github.base_ref, 'release-')
+              || startsWith(github.event.merge_group.base_ref, 'refs/heads/release-')
+            )
+            && '["envoy", "agentgateway"]'
+            || '["envoy"]'
+          ) }}
+        # "off" enables no unrelated preview features; "on" enables all of them.
+        preview: ['off', 'on']
+        sandbox: [gvisor, microvm]
+        # IPv4 and IPv6-only run presubmit. Dual-stack joins them after merge
+        # and on the weekly schedule.
+        ip_family: >-
+          ${{ fromJSON(
+            (github.event_name != 'pull_request' && github.event_name != 'merge_group')
+            && '["ipv4", "ipv6", "dual"]'
+            || '["ipv4", "ipv6"]'
+          ) }}
+        exclude:
+        - preview: 'on'
+          ip_family: ipv6
+        - preview: 'on'
+          ip_family: dual
+    env:
+      IP_FAMILY: ${{ matrix.ip_family }}
+      E2E_ATENET_DATAPLANE: ${{ matrix.dataplane }}
+      # Apply the e2e test component (short atelet snapshot delays) during the
+      # control-plane install.
+      ATE_INSTALL_E2E_TUNING: "true"
+      # The installer requires a credential provider selection, and deploys the
+      # bundled Kubernetes Secrets provider with the control plane. Job-wide so
+      # every ate-setup invocation in this job sees the same selection.
+      ATE_CREDENTIAL_PROVIDER: '{"name":"k8s.io"}'
+      # Job-wide for the same reason. The e2e steps pass it to the suites as
+      # --preview, so tests see the same gates as the install.
+      ATE_PREVIEW: >-
+        ${{ matrix.preview == 'on' && 'ALL'
+          || matrix.ip_family != 'ipv4' && 'ActorIPv6'
+          || '' }}
+      # The suites' router client (internal/e2e/ingressauth.go). Only e2e
+      # installs allowlist it, so the suites can reach actors through the
+      # router's mTLS listeners.
+      ATE_INGRESS_ALLOWED_SPIFFE_IDS: spiffe://cluster.local/ns/ate-e2e-router-client/sa/router-client
+      # One lane of each dataplane reinstalls the egress gateway with
+      # --egress-upstream-ca-bundle-configmap. This names its ConfigMap for
+      # TestEgressUpstreamCABundle.
+      E2E_EGRESS_UPSTREAM_CA_BUNDLE_CONFIGMAP: >-
+        ${{ matrix.preview == 'off' && matrix.sandbox == 'gvisor' && matrix.ip_family == 'ipv4'
+          && 'e2e-egress-roots' || '' }}
+      # The lane name is also used for its JUnit file.
+      LANE: >-
+        ${{ format('e2e-{0}{1}{2}', matrix.sandbox,
+          matrix.ip_family != 'ipv4' && format('-{0}', matrix.ip_family) || '',
+          matrix.preview == 'on' && '-preview' || '') }}
+      ARTIFACTS: ${{ github.workspace }}/_artifacts
+      DOCKERHUB_MIRROR: https://mirror.gcr.io
+      # Cache the envoy-dataplane Rust build. Only main writes it, so PRs
+      # share one copy instead of each storing their own.
+      DOCKER_BUILD_FLAGS: >-
+        --cache-from type=gha,scope=envoy-dataplane
+        ${{ github.ref == 'refs/heads/main' && matrix.dataplane == 'envoy' && matrix.preview == 'off'
+          && matrix.sandbox == 'gvisor' && matrix.ip_family == 'ipv4'
+          && '--cache-to type=gha,mode=max,scope=envoy-dataplane,ignore-error=true' || '' }}
+    steps:
+    - name: Checkout
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+    - name: Configure Docker Hub mirror
+      run: .github/scripts/configure-docker-mirror.sh
+    - name: Setup Go
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version-file: 'go.mod'
+        # ko's flags (CGO_ENABLED=0, -trimpath) don't match the unit test
+        # builds, so e2e has its own cache below
+        cache: false
+    - name: Restore Go build cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: e2e-go-${{ runner.os }}-${{ github.sha }}
+        restore-keys: e2e-go-${{ runner.os }}-
+    - name: Set up Docker Buildx
+      # The docker-container driver is what can use the GitHub Actions cache.
+      # Host networking and plain HTTP let it push to the kind registry.
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      with:
+        driver-opts: |
+          image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          network=host
+        buildkitd-config-inline: |
+          [registry."localhost:5001"]
+            http = true
+          [registry."docker.io"]
+            mirrors = ["mirror.gcr.io"]
+    - name: Expose GitHub runtime to buildx
+      # buildx's gha cache backend reads these from the environment, but the
+      # runner only passes them to actions, not to run steps.
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          for (const [key, value] of Object.entries(process.env)) {
+            if (key.startsWith('ACTIONS_')) core.exportVariable(key, value);
+          }
+    - name: Restore microVM assets
+      id: microvm-assets
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        # Assembling the assets (download kata-static + cloud-hypervisor) is
+        # pinned by the SHA-256 digests in
+        # manifests/ate-install/sandboxconfig-microvm.yaml.tmpl, so key the
+        # cache on its hash. The push-to-main run populates the default-branch
+        # cache PRs inherit; the weekly schedule refreshes it. ate-setup skips
+        # assembling when these are present.
+        path: bin/microvm-assets
+        key: microvm-assets-${{ hashFiles('manifests/ate-install/sandboxconfig-microvm.yaml.tmpl') }}
+    - name: Enable KVM
+      # Grant the runner access to /dev/kvm so create-kind-cluster.sh mounts it into
+      # the node and labels it for the micro-VM sandbox class.
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+          | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+    - name: Create cluster
+      run: hack/create-kind-cluster.sh
+    - name: Install Agent Substrate (${{ matrix.dataplane }})
+      # The dataplane selection applies to both the ingress router and egress
+      # gateway. ATE_PREVIEW above selects the preview features.
+      env:
+        ATE_ATENET_DATAPLANE: ${{ matrix.dataplane }}
+      run: go run ./cmd/ate-setup --kind deploy ate-system
+    - name: Stage gVisor assets for IPv6-only CI
+      if: ${{ matrix.ip_family == 'ipv6' && matrix.sandbox == 'gvisor' }}
+      run: .github/scripts/stage-gvisor-assets-kind.sh
+    - name: Save microVM assets
+      if: >-
+        ${{ github.ref == 'refs/heads/main' && steps.microvm-assets.outputs.cache-hit != 'true'
+          && matrix.dataplane == 'envoy' && matrix.preview == 'off' && matrix.sandbox == 'microvm'
+          && matrix.ip_family == 'ipv4' }}
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: bin/microvm-assets
+        key: ${{ steps.microvm-assets.outputs.cache-primary-key }}
+    - name: Enable NFS
+      # Load NFS kernel modules so in-cluster NFS server and CSI driver can run.
+      run: |
+        sudo modprobe nfs || true
+        sudo modprobe nfsd || true
+    - name: Install CSI NFS driver
+      run: go run ./cmd/ate-setup --kind setup csi nfs
+    # Deploy only the demos for the class under test. The suites build their
+    # actors from the counter and egress ActorTemplates for that class. The
+    # egress demo's actors trust the CA the gateway mints its leaves from.
+    - name: Deploy demos (${{ matrix.sandbox }})
+      env:
+        DEMO_SUFFIX: ${{ matrix.sandbox == 'microvm' && '-microvm' || '' }}
+      run: |
+        go run ./cmd/ate-setup --kind deploy demo "counter${DEMO_SUFFIX}"
+        go run ./cmd/ate-setup --kind deploy demo "egress${DEMO_SUFFIX}"
+    - name: Trust local TLS origins in egress gateway
+      run: hack/setup-e2e-egress-tls-kind.sh
+    - name: Reinstall egress gateway with a CA bundle ConfigMap
+      if: ${{ env.E2E_EGRESS_UPSTREAM_CA_BUNDLE_CONFIGMAP != '' }}
+      run: hack/setup-e2e-egress-ca-bundle-kind.sh
+    - name: Run E2E tests (${{ matrix.sandbox }})
+      # E2E_SANDBOX_CLASS repoints every fixture at its micro-VM variant (see
+      # internal/e2e/sandbox.go). Empty selects gVisor. The stock Kata guest
+      # cannot create a container in a user namespace, so the default
+      # SandboxConfig does not list user-namespaces-v1.
+      env:
+        E2E_SANDBOX_CLASS: ${{ matrix.sandbox == 'microvm' && 'microvm' || '' }}
+        E2E_PARALLELISM: 8
+        E2E_JUNIT_FILE: ${{ github.workspace }}/_artifacts/${{ env.LANE }}.xml
+      run: hack/run-e2e-kind.sh -args --no-color --preview="${ATE_PREVIEW}" --microvm-guest-user-namespaces=false
+    # The lane must have reported tests; a `-run` filter that stops matching
+    # otherwise leaves it green and empty. run-e2e.sh registers the lane in the
+    # manifest, and refuses to run in CI without E2E_JUNIT_FILE.
+    - name: Require the lane to have run tests
+      if: always()
+      run: go -C tools/junittool run . verify -manifest "${ARTIFACTS}/expected-junit.txt"
+    - name: Summarize test failures
+      if: always()
+      run: go -C tools/junittool run . report "${ARTIFACTS}"
+    - name: Save Go build cache
+      # Main only, so PRs restore the latest main build rather than each
+      # storing its own copy.
+      if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.dataplane == 'envoy' && matrix.preview == 'off' && matrix.sandbox == 'gvisor' && matrix.ip_family == 'ipv4' }}
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: e2e-go-${{ runner.os }}-${{ github.sha }}
+    - name: Upload test results
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: >-
+          ${{ format('test-results-e2e-{0}-{1}{2}{3}', matrix.dataplane, matrix.sandbox,
+            matrix.ip_family != 'ipv4' && format('-{0}', matrix.ip_family) || '',
+            matrix.preview == 'on' && '-preview' || '') }}
+        path: ${{ env.ARTIFACTS }}
+        if-no-files-found: error
+    - name: Dump diagnostics on failure
+      if: failure()
+      run: .github/scripts/dump-diagnostics.sh
+  # The required check, so the branch rules don't list each lane. Passes when
+  # every blocking lane passed, or when changes found only docs and the lanes
+  # skipped.
+  e2e-test:
+    needs: [changes, e2e]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Require every blocking e2e lane to pass
+      env:
+        # code is only set when changes succeeded, and code=false always
+        # skips the lanes.
+        PASSED: ${{ needs.e2e.result == 'success' || needs.changes.outputs.code == 'false' }}
+      run: test "${PASSED}" = true

@@ -16,6 +16,7 @@ package hardware
 
 import (
 	"runtime"
+	"slices"
 	"testing"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
@@ -342,16 +343,21 @@ func TestWorkerRuntimeFor(t *testing.T) {
 		return &ateapi.ActorSandboxRuntime{SandboxClass: "microvm", Version: c}
 	}
 	for _, tc := range []struct {
-		name string
-		snap *ateapi.ActorSandboxRuntime
-		want *ateapi.WorkerSandboxRuntime
+		name   string
+		snap   *ateapi.ActorSandboxRuntime
+		usable func(*ateapi.WorkerSandboxClass, *ateapi.WorkerSandboxRuntime) bool
+		want   *ateapi.WorkerSandboxRuntime
 	}{
 		{name: "cold boot runs the default", want: def},
 		{name: "a restore runs the matching runtime", snap: stamp(compat("old")), want: old},
 		{name: "a snapshot nothing restores cold boots on the default", snap: stamp(compat("gone")), want: def},
+		{name: "a restore whose runtime Where rejects cold boots on the default", snap: stamp(compat("old")), usable: except(old), want: def},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := NewRequirement(tc.snap)
+			if tc.usable != nil {
+				r = r.Where(tc.usable)
+			}
 			got := r.WorkerRuntimeFor(status)
 			if got != tc.want {
 				t.Errorf("WorkerRuntimeFor() = %v, want %v", got, tc.want)
@@ -390,6 +396,7 @@ func TestBestRuntime(t *testing.T) {
 		name         string
 		status       *ateapi.WorkerStatus
 		snap         *ateapi.ActorSandboxRuntime
+		usable       func(*ateapi.WorkerSandboxClass, *ateapi.WorkerSandboxRuntime) bool
 		wantRuntime  *ateapi.WorkerSandboxRuntime
 		wantFidelity ateapi.SnapshotFidelity
 	}{
@@ -435,12 +442,55 @@ func TestBestRuntime(t *testing.T) {
 			wantRuntime:  nil,
 			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED,
 		},
+		{
+			name:         "zero requirement returns nil and UNSPECIFIED when Where rejects DefaultRuntime",
+			status:       status,
+			snap:         nil,
+			usable:       except(def),
+			wantRuntime:  nil,
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED,
+		},
+		{
+			name:         "Where moves a restore to the next runtime that matches",
+			status:       status,
+			snap:         stamp("microvm", &ateapi.VersionedSandboxCompat{SchemaVersion: SchemaVersionV1, Attributes: []*ateapi.AttributeEntry{{Key: AttrArchitecture, Value: "amd64"}}}),
+			usable:       except(def, restorable1),
+			wantRuntime:  restorable0,
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		},
+		{
+			name:         "Where rejecting the matching runtime falls back to DefaultRuntime at ROOTFS",
+			status:       status,
+			snap:         stamp("microvm", compat("v0")),
+			usable:       except(restorable0),
+			wantRuntime:  def,
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+		},
+		{
+			name:         "Where rejecting DefaultRuntime leaves no ROOTFS fallback",
+			status:       status,
+			snap:         stamp("microvm", compat("gone")),
+			usable:       except(def),
+			wantRuntime:  nil,
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gotRT, gotFidelity := NewRequirement(tc.snap).BestRuntime(tc.status)
+			r := NewRequirement(tc.snap)
+			if tc.usable != nil {
+				r = r.Where(tc.usable)
+			}
+			gotRT, gotFidelity := r.BestRuntime(tc.status)
 			if gotRT != tc.wantRuntime || gotFidelity != tc.wantFidelity {
 				t.Errorf("BestRuntime() = (%v, %v), want (%v, %v)", gotRT, gotFidelity, tc.wantRuntime, tc.wantFidelity)
 			}
 		})
+	}
+}
+
+// except is a Where test that rejects rts.
+func except(rts ...*ateapi.WorkerSandboxRuntime) func(*ateapi.WorkerSandboxClass, *ateapi.WorkerSandboxRuntime) bool {
+	return func(_ *ateapi.WorkerSandboxClass, rt *ateapi.WorkerSandboxRuntime) bool {
+		return !slices.Contains(rts, rt)
 	}
 }

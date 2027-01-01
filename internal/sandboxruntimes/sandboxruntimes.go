@@ -14,7 +14,7 @@
 
 // Package sandboxruntimes reads and writes a worker's sandbox runtimes file,
 // which atelet keeps in the worker's directory (nodepath.WorkerPath) as
-// nodepath.SandboxRuntimesFileName.
+// nodepath.SandboxRuntimesV2FileName.
 package sandboxruntimes
 
 import (
@@ -54,6 +54,9 @@ type Runtime struct {
 	// Version is the compatibility attributes atelet computed for the
 	// runtime, which the worker registers under the current schema version.
 	Version Attributes `json:"version"`
+	// Capabilities are the capability tokens the runtime's SandboxConfig
+	// version lists. The worker reports them with the runtime.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // Attributes maps a compatibility attribute key, e.g. "sandbox_bundle_hash",

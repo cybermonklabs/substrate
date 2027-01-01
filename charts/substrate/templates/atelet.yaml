@@ -189,6 +189,10 @@ spec:
       - key: cloud.google.com/compute-class
         operator: Exists
         effect: NoSchedule
+      # GKE Sandbox reserves its nodes with this taint.
+      - key: sandbox.gke.io/runtime
+        operator: Exists
+        effect: NoSchedule
       {{- with include "substrate.imagePullSecrets" . }}{{- . | nindent 6 }}{{- end }}
       initContainers:
       - name: objectstore-plugin

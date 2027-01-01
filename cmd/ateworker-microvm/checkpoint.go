@@ -279,11 +279,24 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 		slog.Duration("durable_dir", dDurable), slog.Duration("rootfs_upper", dUpper),
 		slog.Duration("teardown", dTeardown))
 	s.recordFinalIfEnded(ctx, hosted)
-	resp := &ateworkerpb.CheckpointWorkloadResponse{SnapshotFiles: snapshotFiles, DataSnapshotFiles: durableFiles}
+	resp := checkpointResponse(req, snapshotFiles, durableFiles)
 	if err := ateworker.RecordCheckpoint(checkpointDir, s.bootID, scope, resp); err != nil {
 		slog.WarnContext(ctx, "Failed to record checkpoint completion marker", slog.String("actorUID", actorUID), slog.Any("err", err))
 	}
 	return resp, nil
+}
+
+// checkpointResponse returns the response for req's snapshot files. A memory
+// snapshot taken in a user namespace requires the user namespace token on the
+// runtime that restores it. A restore elsewhere would serve the share
+// without virtiofsd's ID translation, and the guest's files would show other
+// owners.
+func checkpointResponse(req *ateworkerpb.CheckpointWorkloadRequest, snapshotFiles, durableFiles []string) *ateworkerpb.CheckpointWorkloadResponse {
+	resp := &ateworkerpb.CheckpointWorkloadResponse{SnapshotFiles: snapshotFiles, DataSnapshotFiles: durableFiles}
+	if req.GetFidelity() == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY && req.GetSpec().GetUserNamespace() {
+		resp.Capabilities = &ateworkerpb.SnapshotCapabilities{Required: []string{resources.UserNamespacesCapability}}
+	}
+	return resp
 }
 
 // maxConsecutiveCheckpointWaitReadyFailures is the number of consecutive

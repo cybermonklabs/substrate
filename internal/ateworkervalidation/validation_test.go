@@ -456,6 +456,32 @@ func TestValidateContainer(t *testing.T) {
 		}),
 		want: field.ErrorList{field.TooMany(field.NewPath("external_volume_mounts"), 33, 32).WithOrigin("maxItems")},
 	}, {
+		name: "valid devices",
+		obj: valid(func(c *ateworkerpb.Container) {
+			c.ContainerSpec = &ateworkerpb.ContainerSpec{Devices: []string{"/dev/net/tun", "/dev/fuse"}}
+		}),
+	}, {
+		name: "unknown device",
+		obj: valid(func(c *ateworkerpb.Container) {
+			c.ContainerSpec = &ateworkerpb.ContainerSpec{Devices: []string{"/dev/kvm"}}
+		}),
+		want: field.ErrorList{field.NotSupported[string](field.NewPath("container_spec", "devices").Index(0), nil, nil)},
+	}, {
+		name: "duplicate device",
+		obj: valid(func(c *ateworkerpb.Container) {
+			c.ContainerSpec = &ateworkerpb.ContainerSpec{Devices: []string{"/dev/fuse", "/dev/fuse"}}
+		}),
+		want: field.ErrorList{field.Duplicate(field.NewPath("container_spec", "devices").Index(1), nil)},
+	}, {
+		name: "too many devices",
+		obj: valid(func(c *ateworkerpb.Container) {
+			c.ContainerSpec = &ateworkerpb.ContainerSpec{}
+			for range 17 {
+				c.ContainerSpec.Devices = append(c.ContainerSpec.Devices, "/dev/fuse")
+			}
+		}),
+		want: field.ErrorList{field.TooMany(field.NewPath("container_spec", "devices"), 17, 16).WithOrigin("maxItems")},
+	}, {
 		name: "duplicate durable-dir mount path",
 		obj: valid(func(c *ateworkerpb.Container) {
 			c.DurableDirVolumeMounts = []*ateworkerpb.VolumeMount{{Name: "a", MountPath: "/data"}, {Name: "b", MountPath: "/data"}}

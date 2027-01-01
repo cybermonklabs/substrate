@@ -1,0 +1,1133 @@
+//go:build linux
+
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/child"
+	"go.ate.dev/substrate/internal/workerstats"
+
+	"go.ate.dev/substrate/internal/ateworker/actornet"
+	"go.ate.dev/substrate/internal/ateworker/cgroup"
+
+	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/ch"
+	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/kata"
+	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/third_party/kata/agentpb"
+	"go.ate.dev/substrate/internal/ateworkervalidation"
+	"go.ate.dev/substrate/internal/imagecache"
+	"go.ate.dev/substrate/internal/ocispec"
+	"go.ate.dev/substrate/internal/proto/ateletpb"
+	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/resources"
+	"go.ate.dev/substrate/internal/sizing"
+	"go.ate.dev/substrate/internal/wakeupprobe"
+	"golang.org/x/sys/unix"
+)
+
+// runningActor holds the live state for one actor's micro-VM. ateworker owns the
+// cloud-hypervisor process directly (booted by RunWorkload or relaunched by
+// RestoreWorkload), so it tracks that process and its api-socket for teardown.
+type runningActor struct {
+	// activationUID identifies this run or restore. Immutable once published.
+	activationUID string
+
+	// baseID is the FROZEN base sandbox id propagated across this actor's restore
+	// lineage. For a cold-run actor this is the actor's own id; for a restored
+	// actor it is the id read from the snapshot's base-id file (the golden id,
+	// propagated). CheckpointWorkload writes it back into the next snapshot's
+	// base-id file so the chain survives suspend->resume->suspend.
+	baseID string
+
+	// ateworker owns this CH process (booted at Run or relaunched at Restore).
+	chProc *child.Process
+	// vfsdProc is the virtiofsd serving the unified share (merged rootfs overlay,
+	// durable-dir volumes, and CSI volumes). ateworker owns it; teardownActor
+	// kills it after the CH process.
+	vfsdProc *child.Process
+	// apiSocket is the CH api-socket for this ateworker-owned VMM.
+	apiSocket string
+	// stopping is set once teardown starts, so watchVM can tell an expected
+	// exit from a crash: shutting the VM down makes cloud-hypervisor exit, and
+	// virtiofsd exits once its only client is gone.
+	stopping atomic.Bool
+	// memoryBytes is the actor's memory limit, what it books on the worker.
+	memoryBytes int64
+	// memory kills the actor's cgroup once it is stuck at its memory.high.
+	memory cgroup.MemoryGuard
+
+	// restoreSourceDir is the snapshot dir this actor was OnDemand-restored from
+	// (CH demand-pages its guest RAM from it). Set when restored via OnDemand.
+	// CheckpointWorkload overlays CH's new (sparse, faulted-only) snapshot onto this
+	// base to produce a COMPLETE snapshot (CH's OnDemand snapshot alone drops the
+	// un-faulted pages). Empty for cold-run actors (their snapshot is already complete).
+	restoreSourceDir string
+
+	// preserveRestoreSource marks restoreSourceDir as a preserved snapshot
+	// (preserve_restore_dir): the next checkpoint must copy-merge, not move it.
+	preserveRestoreSource bool
+
+	// snapshotIsSelfContained is set when this actor was restored eagerly, which
+	// reads every populated extent up front. Every page the snapshot had is then
+	// resident, so cloud-hypervisor's next snapshot already holds all of it and
+	// there is no delta to overlay onto restoreSourceDir.
+	snapshotIsSelfContained bool
+
+	// guestAgent is the kata-agent ttrpc connection retained past boot. Three
+	// things share it: the stdout/stderr forwarding goroutines (they pump the
+	// container's output via ReadStdout/ReadStderr on this connection for the
+	// actor's lifetime), the container exit watch, and GetWorkloadStats (via
+	// the hosted actor's guest stats target, which points at this same
+	// client). It is NOT closed when RunWorkload / RestoreWorkload return;
+	// teardownActor closes it, which makes the in-flight calls fail and waits
+	// for those goroutines to exit. Both boot and restore fail if they cannot
+	// dial the agent, so a running actor always has one; nil only once
+	// teardown has closed it.
+	guestAgent *agentConn
+
+	// workloadIDs are the guest container ids of this actor's workloads, for the
+	// SIGTERM the graceful shutdown propagates into the guest (see shutdown.go).
+	workloadIDs []string
+
+	// checkpointWaitReadyFailures counts consecutive CheckpointWorkload calls
+	// where the VMM stayed alive and its api-socket did not answer. Guarded by
+	// AteWorkerService.locks for this actor.
+	checkpointWaitReadyFailures int
+}
+
+// baseIDFile is a tiny snapshot file (under the checkpoint/restore dir) holding
+// the FROZEN base sandbox id — the id the guest's virtio-fs find-paths are pinned
+// to (<baseID>/rootfs). It is the id the RO base was FIRST shared under (the golden
+// actor's cold-run id) and is INVARIANT across every restore of that actor's
+// lineage: the guest memory keeps referencing <baseID>/rootfs, while the snapshot
+// config.json's socket paths get rewritten to the current actor UID on each restore.
+// RestoreWorkload reads this to lay the reconstructed-from-image base at the path
+// the guest expects. (The config.json socket id is the WRONG source — it equals the
+// current id, not the frozen golden id, for any restored-then-checkpointed actor.)
+const baseIDFile = "base-id"
+
+// Asset names in RunWorkloadRequest.runtime_asset_paths (set by atelet's
+// fetchRuntimeAssets, keyed by the ActorTemplate runtime asset names).
+const (
+	assetCH        = "cloud-hypervisor"
+	assetKernel    = "kata-kernel"
+	assetImage     = "kata-image"
+	assetVirtiofsd = "virtiofsd"
+
+	// guestImagePmemID names the virtio-pmem device that carries the guest
+	// image, in the VM config and so in every snapshot's config.json.
+	guestImagePmemID = "guest-image"
+)
+
+// kataAgentPath is where the kata guest image keeps the agent binary. buildVMConfig
+// boots it as PID 1 (init=), so it is the guest's entire userspace.
+const kataAgentPath = "/usr/bin/kata-agent"
+
+// actorOverhead is what an actor costs outside its guest, in the same worker
+// pod cgroup, which the control plane books with every actor: cloud-hypervisor
+// and virtiofsd, and the host page tables for guest RAM, KVM's EPT and the
+// memfd's xarray.
+var actorOverhead = &ateletpb.RuntimeOverhead{MemoryBytes: 4 << 20, MemoryBytesPerGib: 8 << 20}
+
+// memoryReservedBytes is how much of the worker pod's memory limit we keep from
+// actors: the worker process itself, and the page cache of snapshot writes in
+// flight.
+const memoryReservedBytes = 32<<20 + snapshotWriteSlots*snapshotWriteHeadroom
+
+// minGuestMemMiB is the floor for guest RAM, and so for an actor's memory limit. A
+// smaller one is rejected at cold boot (see resolveGuestMemMiB), since too little
+// RAM makes the guest hang on boot rather than fail cleanly.
+//
+// Measured against the counter demo on a guest booting the agent as PID 1: 32MiB never
+// reaches Ready, 64MiB boots but idles with 1.1MB free (it only survives because page
+// cache is reclaimable), and 128MiB idles with 43MiB free. So 128 is the smallest size
+// with real headroom, not the smallest that boots — a workload heavier than a static Go
+// binary needs more, and this floor cannot know how much.
+const minGuestMemMiB = 128
+
+// workloadIDs returns the guest container ids for the actor's containers, in
+// order. Recorded on runningActor so the SIGTERM handler knows which guest
+// workloads to signal and wait on, and it must name what the guest actually
+// runs: a container the agent does not know is rejected with InvalidContainerId,
+// and graceful shutdown then gives up without ever reaching the workload.
+func workloadIDs(ctrs []actorContainer) []string {
+	ids := make([]string, 0, len(ctrs))
+	for _, c := range ctrs {
+		ids = append(ids, c.id)
+	}
+	return ids
+}
+
+// actorContainer is one of the actor's containers prepared for the shared micro-VM:
+// its name, its kata container ID (also the merged rootfs's find-paths subdir), its
+// host OCI bundle and the bundle rootfs that backs the overlay lower, and its OCI
+// spec. The writable upper is a host directory (see rootfsupper.go); the host kernel
+// merges the two.
+type actorContainer struct {
+	name         string
+	id           string // see ocispec.GuestContainerID
+	bundle       string
+	bundleRootfs string
+	// spec is the container's OCI spec shaped for micro-VM execution.
+	spec *specs.Spec
+	// imageMounts are the image volumes this container mounts, and where.
+	imageMounts []*ateworkerpb.VolumeMount
+}
+
+// resolvedRuntime holds the concrete binary paths for a request, taken from fetched
+// runtime assets when present, else the process flags.
+type resolvedRuntime struct {
+	chBinary  string // path to the cloud-hypervisor binary
+	virtiofsd string // path to virtiofsd (overlay RO lower); "" => "virtiofsd" on PATH
+}
+
+// firstNonEmpty returns the first non-empty string, or "" if all are empty.
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// resolveRuntime resolves the cloud-hypervisor binary from fetched assets, falling
+// back to the flag.
+func (s *AteWorkerService) resolveRuntime(paths map[string]string) resolvedRuntime {
+	return resolvedRuntime{
+		chBinary:  firstNonEmpty(paths[assetCH], s.chBinary),
+		virtiofsd: paths[assetVirtiofsd],
+	}
+}
+
+// RunWorkload boots the actor as a cloud-hypervisor micro-VM and starts its containers.
+//
+// ateworker boots cloud-hypervisor directly (no kata shim) and gives each container a
+// rootfs merged ON THE HOST: overlay(image lower + host-disk upper), served over the
+// one kataShared virtio-fs share. It drives the kata clh boot (vm.create kernel+image+fs,
+// add-net, vm.boot) and the post-boot setup the shim would otherwise do (agent
+// CreateSandbox + guest network config) before having the kata-agent assemble and
+// start each container.
+//
+// Contract with atelet:
+//   - The runtime assets (guest kernel, guest OS image, cloud-hypervisor, virtiofsd)
+//     are on disk and passed as runtime asset paths.
+//   - Each container's bundle holds the overlay spec its rootfs/ is composed
+//     from. ateworker builds the OCI spec itself.
+func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.RunWorkloadRequest) (resp *ateworkerpb.RunWorkloadResponse, retErr error) {
+	if err := ateworkervalidation.ValidateRunWorkloadRequest(ctx, req); err != nil {
+		return nil, err
+	}
+	epoch, err := s.epoch.Require()
+	if err != nil {
+		return nil, err
+	}
+	if err := validateRuntimeAssetPaths(req.GetActorUid(), req.GetActorDirs(), req.GetRuntimeAssetPaths()); err != nil {
+		return nil, err
+	}
+	if !s.locks.Lock(ctx, req.GetActorUid()) {
+		return nil, fmt.Errorf("gave up waiting for the actor's lock: %w", ctx.Err())
+	}
+	defer s.locks.Unlock(req.GetActorUid())
+	release, err := s.beginRPC(req.GetActorUid(), rpcRunWorkload)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	if err := s.tunnel.Deactivate(ctx, workerstats.ActorAttributionFromRequest(req)); err != nil {
+		return nil, err
+	}
+
+	p := actorBootParams{
+		activationUID:    req.GetActivationUid(),
+		actorRef:         resources.ActorRef{Atespace: req.GetAtespace(), Name: req.GetActorName()},
+		actorUID:         req.GetActorUid(),
+		actorDirs:        req.GetActorDirs(),
+		templateAtespace: req.GetActorTemplateAtespace(),
+		templateName:     req.GetActorTemplateName(),
+		containers:       req.GetSpec().GetContainers(),
+		userNamespace:    req.GetSpec().GetUserNamespace(),
+		assetPaths:       req.GetRuntimeAssetPaths(),
+		egressGateway:    req.GetEgressGateway(),
+		size:             sizing.FromLimits(req.GetResources().GetLimits()),
+	}
+
+	attribution := p.actorAttribution()
+	s.actorLogger.EmitLifecycleLog(ctx, "Actor starting", attribution)
+
+	if err := s.endPreviousActivation(ctx, attribution.UID, req.GetActorDirs()); err != nil {
+		return nil, err
+	}
+	// Publish attribution before boot so stats can include startup usage.
+	if _, err := s.hostActor(ctx, attribution, false, p.size.MemoryBytes); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if retErr != nil {
+			// Detached: the RPC's context may be what failed it.
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cleanupCancel()
+			_ = s.unhostActor(cleanupCtx, attribution.UID)
+		}
+	}()
+	if err := s.borrow.Wait(ctx); err != nil {
+		return nil, err
+	}
+
+	if err := s.coldBootActorRetrying(ctx, p); err != nil {
+		return nil, err
+	}
+	s.actorLogger.EmitLifecycleLog(ctx, "Actor started", attribution)
+	slog.InfoContext(ctx, "Actor started (overlay rootfs)", slog.String("id", p.actorUID))
+	return &ateworkerpb.RunWorkloadResponse{WorkerEpoch: epoch}, nil
+}
+
+// actorBootParams is what a cold boot needs about an actor. It comes from a Run
+// request, or from a Restore request whose snapshot fidelity covers only the
+// durable-dir volumes (the workload itself cold-starts).
+type actorBootParams struct {
+	activationUID    string
+	actorRef         resources.ActorRef
+	actorUID         string
+	actorDirs        *ateworkerpb.ActorDirs
+	templateAtespace string
+	templateName     string
+	containers       []*ateworkerpb.Container
+	// userNamespace runs the containers in the actor's user namespace.
+	userNamespace bool
+	assetPaths    map[string]string
+	// egressGateway is nil unless actor TCP should be redirected through atunnel.
+	egressGateway *ateworkerpb.EgressGateway
+	// size is the actor's declared limits (from the ActorTemplate), supplied on
+	// the RunWorkload / RestoreWorkload RPC. It sizes the VM itself (vCPUs,
+	// memory); a container's own cgroup limit comes from its declared resources.
+	size sizing.SandboxSize
+	// rootfsUpperSnapshotDir, when set, names a snapshot directory holding the
+	// per-container rootfs upper tars; the cold boot re-materializes the uppers
+	// from it instead of starting from a pristine dir. A ROOTFS restore sets it
+	// to the restore dir.
+	rootfsUpperSnapshotDir string
+	// restoreDir, when set, names the snapshot directory RestoreWorkload loaded
+	// atunnel state from, so a cold-boot retry can reload it before re-hosting.
+	restoreDir string
+}
+
+func (p actorBootParams) attribution() resources.ActorAttribution {
+	return resources.ActorAttribution{
+		Ref:              p.actorRef,
+		UID:              p.actorUID,
+		TemplateAtespace: p.templateAtespace,
+		TemplateName:     p.templateName,
+	}
+}
+
+// actorAttribution regroups the actor fields that arrived on the Run/Restore
+// request.
+func (p actorBootParams) actorAttribution() resources.ActorAttribution {
+	return resources.ActorAttribution{
+		Ref:              p.actorRef,
+		UID:              p.actorUID,
+		TemplateAtespace: p.templateAtespace,
+		TemplateName:     p.templateName,
+	}
+}
+
+// coldBootAttempts is how many times a cold boot is tried when the micro-VM
+// stops before the kata-agent answers. Two: one retry covers a transient guest
+// death (a contended host makes the guest's boot pathologically slow, and a
+// boot that stalls long enough is torn down guest-side), and beyond that the
+// fault is not transient and the caller should hear about it.
+const coldBootAttempts = 2
+
+// coldBootActorRetrying cold-boots the actor, retrying if the micro-VM stopped
+// before the kata-agent answered.
+//
+// Retrying is safe there and nowhere else: a guest that never reached its agent
+// ran none of the actor's containers, so the attempt has no observable effect,
+// and coldBootActor's failure path tears the whole thing down (VMM, virtiofsds,
+// network, bundle mounts) before returning. It is also the only recovery — the
+// dead VM does not come back, so the alternative is failing the actor's resume.
+// Every retry is logged alongside the guest's boot diagnostics, so a guest that
+// dies at boot is never silent.
+func (s *AteWorkerService) coldBootActorRetrying(ctx context.Context, p actorBootParams) error {
+	for attempt := 1; ; attempt++ {
+		err := s.coldBootActor(ctx, p)
+		if err == nil || attempt >= coldBootAttempts || !errors.Is(err, errGuestStopped) {
+			return err
+		}
+		slog.WarnContext(ctx, "Micro-VM stopped before the kata-agent answered; retrying cold boot",
+			slog.String("id", p.actorUID), slog.Int("attempt", attempt), slog.Any("err", err))
+		// The failed attempt deactivated egress, which retires the listener
+		// bound to it, so the network is rebuilt. The actor keeps its slot.
+		if p.restoreDir != "" {
+			if err := s.tunnel.Restore(p.attribution(), p.restoreDir); err != nil {
+				return err
+			}
+		}
+		if _, err := s.hostActor(ctx, p.attribution(), false, p.size.MemoryBytes); err != nil {
+			return err
+		}
+	}
+}
+
+// coldBootActor boots the actor's micro-VM from scratch and starts its
+// containers, publishing the VM on the actor's hosted record. The caller holds
+// the actor's lifecycle lock and owns the lifecycle logging.
+func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams) (retErr error) {
+	actorUID := p.actorUID
+
+	// All of the actor's containers share the one micro-VM (which is the pod
+	// sandbox): each gets its own overlay rootfs and its own kata-agent
+	// CreateContainer/StartContainer, driven below after the shared boot +
+	// CreateSandbox + guest networking.
+	containers := p.containers
+
+	// ateworker builds the CH vm.create itself, so it needs the guest kernel + image
+	// paths directly.
+	paths := p.assetPaths
+	kernel, image := paths[assetKernel], paths[assetImage]
+	if kernel == "" || image == "" {
+		return fmt.Errorf("ateworker-microvm requires %q and %q asset paths", assetKernel, assetImage)
+	}
+	rr := s.resolveRuntime(paths)
+	egress, err := s.tunnel.PrepareEgress(ctx, p.attribution(), p.egressGateway)
+	if err != nil {
+		return err
+	}
+
+	// Networking (host side): the actor's own namespace. The tap is built below
+	// (after the VM exists) so its FDs are fresh. The caller unhosts on final
+	// failure; a retry keeps the actor's slot and replaces its network.
+	defer func() {
+		if retErr != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if cleanupErr := s.tunnel.Deactivate(cleanupCtx, p.attribution()); cleanupErr != nil {
+				slog.WarnContext(cleanupCtx, "Failed to deactivate actor networking after Run failure", slog.Any("err", cleanupErr))
+			}
+			// Kill what is left in the actor's leaf and clear its sandbox
+			// state, so unhostActor can remove the leaf.
+			s.cleanupSandboxState(cleanupCtx, actorUID)
+			// Detach any bundle rootfs overlays mounted by buildActorContainers
+			// before the failure, mirroring teardownActor's cleanup.
+			if err := imagecache.UnmountBundlesUnder(p.actorDirs.GetOciBundleDir()); err != nil {
+				slog.WarnContext(ctx, "Failed to unmount bundle rootfs overlays after Run failure", slog.Any("err", err))
+			}
+		}
+	}()
+
+	// Clean stale per-sandbox state before anything touches the host upper dir.
+	// Also  create the runtime dir for the sockets.
+
+	s.cleanupSandboxState(ctx, actorUID)
+	if err := os.MkdirAll(kata.VMDir(actorUID), 0o700); err != nil {
+		return fmt.Errorf("while creating VM dir: %w", err)
+	}
+
+	// Stage the host upper dir in the background (pristine, or from a ROOTFS
+	// snapshot's tars) and join it right before the overlay mounts need it,
+	// hiding it behind the bundle preparation below. Every return before the
+	// join must drain the goroutine, or a retry's staging would race it.
+	upperDone := make(chan error, 1)
+	upperJoined := false
+	go func() {
+		upperDone <- stageRootfsUpper(p.actorDirs, p.rootfsUpperSnapshotDir, containerNames(containers))
+	}()
+	defer func() {
+		if !upperJoined {
+			<-upperDone
+		}
+	}()
+
+	// Egress before the guest boots, ingress after the wakeup probe (see
+	// tunnel.Tunnel.ActivateEgress).
+	if err := s.tunnel.ActivateEgress(p.attribution(), egress); err != nil {
+		return err
+	}
+
+	kparams := s.kernelParams()
+
+	// Size the VM to the actor's declared limits (see internal/sizing), which the
+	// API requires. vCPUs round up; VM RAM is the memory limit, and what the actor
+	// costs outside the guest is booked as its overhead (see actorOverhead). NB: a MEMORY
+	// snapshot restore reuses the size baked into the snapshot
+	// (restoreMemoryFidelity), so resizing an existing actor takes effect on its
+	// next cold boot.
+	vcpus := p.size.VCPUs()
+	if vcpus == 0 {
+		return errors.New("actor has no cpu limit to size the micro-VM's vCPUs")
+	}
+	memMiB, err := resolveGuestMemMiB(p.size.MemoryBytes)
+	if err != nil {
+		return err
+	}
+
+	// Prepare each container's OCI spec + record its bundle rootfs (the overlay
+	// lower the host merges under the container's writable upper).
+	ctrs, err := s.buildActorContainers(p.actorUID, p.actorDirs, containers, p.userNamespace)
+	if err != nil {
+		return err
+	}
+
+	// Reject limits the guest can never satisfy, before the containers reach the
+	// agent. Restore does not repeat this: it resumes a snapshotted VM, and the
+	// template spec is immutable, so an actor's limits were validated when its
+	// golden was built.
+	if err := checkResourceEnvelope(ctrs, guestEnvelope{
+		memMiB: memMiB,
+		vcpus:  vcpus,
+	}); err != nil {
+		return err
+	}
+
+	// The overlay mounts below need the upper dir in its final state.
+	upperJoined = true
+	if err := <-upperDone; err != nil {
+		return err
+	}
+
+	// Assemble each container's merged rootfs on the host (overlay of image lower +
+	// host upper, mounted into the shared dir) + durable-dir and CSI volumes (if any),
+	// and start the ONE virtiofsd that serves them all. CH connects to it at vm.create
+	// and demand-pages for the actor's lifetime, so ateworker owns the process (killed in teardownActor).
+	leaf, err := cgroup.OpenActorLeaf(actorUID, p.size.MilliCPU, s.leafMemoryHigh(p.size.MemoryBytes))
+	if err != nil {
+		return err
+	}
+	defer leaf.Close()
+	vfsdProc, err := s.stageMergedRootfs(ctx, rr, actorUID, p.actorDirs, ctrs, containers, leaf.SysProcAttr())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			vfsdProc.Stop()
+		}
+	}()
+
+	// Launch a bare VMM (CH + api-socket); ateworker owns this process for teardown.
+	apiSocket := filepath.Join(kata.VMDir(actorUID), "clh-api.sock")
+	chProc, client, err := ch.LaunchVMM(ctx, ch.LaunchVMMOptions{
+		Binary:      rr.chBinary,
+		APISocket:   apiSocket,
+		Stdout:      slogWriter{ctx},
+		Stderr:      slogWriter{ctx},
+		SysProcAttr: leaf.SysProcAttr(),
+	})
+	if err != nil {
+		return fmt.Errorf("while launching VMM: %w", err)
+	}
+	defer func() {
+		if retErr != nil {
+			chProc.Stop()
+		}
+	}()
+
+	if err := requireGuestClockAdvance(client.Info()); err != nil {
+		return err
+	}
+
+	// Assemble the CH VmConfig (kata-compatible cmdline, RO kata image on /dev/pmem0 +
+	// the virtio-fs device; no actor virtio-blk disks — rootfs writes land in the
+	// host-side overlay upper through the shared mount). The console log is also read
+	// on a failed agent dial below, so keep it here.
+	consoleLog := kata.ConsoleLogPath(actorUID)
+	vmCfg := buildVMConfig(actorUID, kernel, image, kparams, consoleLog, memMiB, vcpus, s.guestDebug)
+	if err := client.CreateVM(ctx, vmCfg); err != nil {
+		return fmt.Errorf("while creating VM: %w", err)
+	}
+
+	// Network device: build the actor's tap and add a virtio-net to the created
+	// (pre-boot) VM with its FDs (SCM_RIGHTS).
+	tapFiles, err := setupActorTap(ctx, s.sandboxNetNS(actorUID), "tap0_kata", 1, s.families)
+	if err != nil {
+		return fmt.Errorf("while building tap: %w", err)
+	}
+	defer func() {
+		for _, f := range tapFiles {
+			_ = f.Close() // CH dups adopted FDs; ours always close.
+		}
+	}()
+	var fds []int
+	for _, f := range tapFiles {
+		fds = append(fds, int(f.Fd()))
+	}
+	if err := client.AddNetWithFDs(ctx, actorGuestMAC, 2*len(tapFiles), fds); err != nil {
+		return fmt.Errorf("while adding net device: %w", err)
+	}
+
+	// Boot.
+	if err := client.BootVM(ctx); err != nil {
+		return fmt.Errorf("while booting VM: %w", err)
+	}
+	slog.InfoContext(ctx, "Micro-VM booted", slog.String("id", actorUID), slog.String("api", apiSocket))
+
+	// Dial the kata-agent over hybrid-vsock. The agent starts listening once
+	// the guest boots, well after CH creates the vsock socket file, so poll
+	// the CONNECT until it answers rather than dialing once.
+	tBooted := time.Now()
+	vsockPath := kata.VsockSocketPath(actorUID)
+	if !waitForFile(vsockPath, 15*time.Second) {
+		return fmt.Errorf("kata-agent vsock socket %q did not appear", vsockPath)
+	}
+	tVsock := time.Now()
+	ac, err := dialAgentRetry(ctx, vsockPath, 60*time.Second)
+	if err != nil {
+		logGuestBootDiagnostics(ctx, actorUID, consoleLog)
+		return fmt.Errorf("while dialing kata-agent: %w", err)
+	}
+	tDialed := time.Now()
+	// The agent connection must stay open past this RPC: the stdout/stderr
+	// forwarding goroutines (started below) read over it for the actor's
+	// lifetime. It is stored on the runningActor and closed by teardownActor.
+	// Close it here only if Run fails after this point (no runningActor
+	// recorded).
+	defer func() {
+		if retErr != nil {
+			_ = ac.Close()
+		}
+	}()
+
+	attribution := p.actorAttribution()
+	// Post-boot kata-agent setup: sandbox, guest networking, start each container.
+	if err := s.startActorContainers(ctx, ac, attribution, vsockPath, ctrs); err != nil {
+		return err
+	}
+	tContainers := time.Now()
+
+	// Block until every wakeup-probe-enabled container reports 200.
+	if err := wakeupprobe.WaitAll(ctx, containers, actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(actorUID))); err != nil {
+		return fmt.Errorf("while waiting for container wakeup probe: %w", err)
+	}
+
+	// Everything from BootVM onward, split. ateworker used to log only the total, which
+	// hid where a cold boot actually goes: it is not the guest booting.
+	slog.InfoContext(ctx, "Actor boot phases", slog.String("id", actorUID),
+		slog.Duration("vsock_wait", tVsock.Sub(tBooted)),
+		slog.Duration("agent_dial", tDialed.Sub(tVsock)),
+		slog.Duration("containers", tContainers.Sub(tDialed)),
+		slog.Duration("wakeup_probe", time.Since(tContainers)),
+		slog.Duration("since_boot", time.Since(tBooted)))
+
+	ra := &runningActor{activationUID: p.activationUID, chProc: chProc, vfsdProc: vfsdProc, apiSocket: apiSocket, memoryBytes: p.size.MemoryBytes, baseID: actorUID, guestAgent: ac, workloadIDs: workloadIDs(ctrs)}
+	if err := s.tunnel.ActivateIngress(p.attribution(), s.sandboxDialer(p.actorUID)); err != nil {
+		return err
+	}
+	ra.memory.Resume(uint64(s.leafMemoryHigh(p.size.MemoryBytes)))
+	s.setRunningVM(actorUID, ra)
+	go s.watchVM(p.attribution(), p.actorDirs, ra)
+
+	// Publish the guest to GetWorkloadStats, past every error return above: a
+	// failing attempt closes ac on its way out (and coldBootActorRetrying may
+	// then try the whole boot again), so a target published earlier would leave
+	// the handler polling a connection nobody owns. Same client the forwarding
+	// above reads over — ttrpc multiplexes, and teardownActor ends both.
+	s.setGuestStats(actorUID, &guestStatsTarget{actorUID: actorUID, agent: ac, workloadIDs: ra.workloadIDs})
+	// Looked up while the caller holds the actor's lock, so it is this
+	// activation even if the read below outlives the RPC.
+	if hosted := s.lookupActor(actorUID); hosted != nil {
+		go s.recordInitial(context.WithoutCancel(ctx), hosted)
+	}
+
+	return nil
+}
+
+// buildActorContainers prepares each of the actor's containers for the shared
+// micro-VM: it builds the OCI spec from the request, injects guest DNS and hosts,
+// and records the bundle rootfs that backs the overlay's RO lower. No host disk is
+// mounted here — the merged overlays are assembled in stageMergedRootfs after the
+// sandbox state is clean. Both RunWorkload and RestoreWorkload go through here.
+func (s *AteWorkerService) buildActorContainers(actorUID string, actorDirs *ateworkerpb.ActorDirs, containers []*ateworkerpb.Container, userNamespace bool) ([]actorContainer, error) {
+	ctrs := make([]actorContainer, len(containers))
+	for i, c := range containers {
+		cn := c.GetName()
+		bundle := ociBundlePath(actorDirs, cn)
+		spec := ocispec.Build(ocispec.Options{ActorUID: actorUID, ActorDirs: actorDirs, Container: c, UserNamespace: userNamespace})
+		if err := ocispec.ShapeMicroVM(spec, ocispec.MicroVMOptions{ActorDirs: actorDirs, ContainerName: cn, UnmaskedProc: c.GetContainerSpec().GetUnmaskedProc(), UserNamespace: userNamespace}); err != nil {
+			return nil, fmt.Errorf("while shaping the OCI spec for %q: %w", cn, err)
+		}
+		// Compose the bundle rootfs from the node's cached image layers (an
+		// overlay mounted in this pod's namespace; no-op for bundles without an
+		// overlay spec). Everything downstream — the /etc writes below,
+		// the bind into virtiofsd's shared dir, the read-only remount — then
+		// sees the composed tree, with host-side writes landing in the bundle's
+		// private upper. The guest still builds its own writable upper on top.
+		if err := imagecache.SetupBundleRootfs(bundle); err != nil {
+			return nil, fmt.Errorf("while composing rootfs for %q: %w", cn, err)
+		}
+		bundleRootfs := filepath.Join(bundle, "rootfs")
+		// Set guest DNS and hosts before serving the rootfs over virtio-fs, on boot and restore.
+		if err := actornet.WriteRootfsEtcFiles(bundleRootfs, ocispec.Hostname); err != nil {
+			return nil, fmt.Errorf("while writing guest /etc files for %q: %w", cn, err)
+		}
+		ctrs[i] = actorContainer{
+			name:         cn,
+			id:           ocispec.GuestContainerID(cn),
+			bundle:       bundle,
+			bundleRootfs: bundleRootfs,
+			spec:         spec,
+			imageMounts:  c.GetImageVolumeMounts(),
+		}
+	}
+	return ctrs, nil
+}
+
+// stageMergedRootfs assembles each container's merged rootfs on the host
+// (overlay: image lower + the actor's rootfs-upper dirs) at virtiofsd's
+// find-paths location (SharedDir(id)/<cid>/rootfs), stages durable-dir volumes,
+// CSI volumes, and system-info volumes (if any) under SharedDir(id)/durable,
+// SharedDir(id)/csi, and SharedDir(id)/system-info,
+// then starts the ONE virtiofsd that serves them all. Must run AFTER CleanupSandboxState (which
+// wipes SharedDir) and stageRootfsUpper (which owns the upper contents). The returned virtiofsd cmd outlives this call (CH
+// demand-pages from it); the caller owns it (tracked on runningActor, killed
+// in teardownActor).
+func (s *AteWorkerService) stageMergedRootfs(ctx context.Context, rr resolvedRuntime, id string, actorDirs *ateworkerpb.ActorDirs, ctrs []actorContainer, containers []*ateworkerpb.Container, procAttr *syscall.SysProcAttr) (*child.Process, error) {
+	upperBase := rootfsUpperDir(actorDirs)
+	for _, c := range ctrs {
+		if err := kata.StageMergedRootfs(ctx, c.bundleRootfs, upperBase, c.name, id, c.id); err != nil {
+			return nil, fmt.Errorf("while staging merged rootfs for %q: %w", c.name, err)
+		}
+		for _, vm := range c.imageMounts {
+			src := imagecache.ImageVolumeMountPath(c.bundle, vm.GetName())
+			if err := kata.StageImageVolume(ctx, src, id, c.id, vm.GetName()); err != nil {
+				return nil, fmt.Errorf("while staging image volume %q for %q: %w", vm.GetName(), c.name, err)
+			}
+		}
+	}
+	if hasDurableVolumes(containers) {
+		if err := s.stageDurableVolumes(ctx, id, actorDirs.GetDurableDirVolumeMountsDir()); err != nil {
+			return nil, fmt.Errorf("while staging durable-dir volumes: %w", err)
+		}
+	}
+	if hasCsiVolumes(containers) {
+		if err := s.stageCsiVolumes(ctx, id, actorDirs.GetExternalVolumeMountsDir()); err != nil {
+			return nil, fmt.Errorf("while staging CSI volumes: %w", err)
+		}
+	}
+	if hasSystemInfoVolumes(containers) {
+		if err := s.stageSystemInfoVolumes(ctx, id, actorDirs.GetSystemInfoVolumeRootsDir()); err != nil {
+			return nil, fmt.Errorf("while staging system-info volumes: %w", err)
+		}
+	}
+	vfsdLog, _ := os.OpenFile(virtiofsdLogPath(id), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	vfsdProc, err := kata.StartVirtiofsd(ctx, virtiofsdOptions(rr, id, vfsdLog, procAttr, ctrs))
+	if err != nil {
+		return nil, fmt.Errorf("while starting virtiofsd: %w", err)
+	}
+	return vfsdProc, nil
+}
+
+// virtiofsdOptions configures the virtiofsd serving actor id's share. When
+// ctrs run in a user namespace, it shows the files with the owners that
+// namespace expects. ShapeMicroVM gives every container the same mapping, or
+// none.
+func virtiofsdOptions(rr resolvedRuntime, id string, log *os.File, procAttr *syscall.SysProcAttr, ctrs []actorContainer) kata.VirtiofsdOptions {
+	return kata.VirtiofsdOptions{
+		Binary:      rr.virtiofsd,
+		SocketPath:  kata.VirtiofsdSocketPath(id),
+		SharedDir:   kata.SharedDir(id),
+		Log:         log,
+		SysProcAttr: procAttr,
+		UserNamespace: slices.ContainsFunc(ctrs, func(c actorContainer) bool {
+			return c.spec.Linux != nil && len(c.spec.Linux.UIDMappings) > 0
+		}),
+	}
+}
+
+// kernelParams returns the guest kernel params
+func (s *AteWorkerService) kernelParams() string {
+	kparams := kata.BaseKernelParams
+	if s.guestDebug {
+		kparams = kata.WithAgentDebug(kparams)
+	}
+	return kparams
+}
+
+// resolveGuestMemMiB returns the micro-VM guest RAM (MiB) for an actor's declared
+// memory limit, which is all of it (see actorOverhead). It errors if the limit
+// is unset or below minGuestMemMiB.
+func resolveGuestMemMiB(declaredBytes int64) (int, error) {
+	if declaredBytes <= 0 {
+		return 0, errors.New("actor has no memory limit to size the micro-VM's RAM")
+	}
+	m := int(declaredBytes / (1024 * 1024))
+	if m < minGuestMemMiB {
+		return 0, fmt.Errorf("actor memory limit %dMiB is too small for a microVM, the minimum is %dMiB",
+			m, minGuestMemMiB)
+	}
+	return m, nil
+}
+
+// requireGuestClockAdvance rejects a VMM that does not advance the guest clock
+// across a restore. The guest image boots kata-agent as PID 1 without systemd
+// or chronyd, so an older or unparseable VMM would leave restored guests with a
+// stale wall clock.
+func requireGuestClockAdvance(info ch.VMMInfo) error {
+	if info.AdvancesGuestClockOnRestore() {
+		return nil
+	}
+	return fmt.Errorf("VMM %q (build %q) does not advance the guest clock on restore: Cloud Hypervisor v53.0 or later is required",
+		info.Version, info.BuildVersion)
+}
+
+// buildVMConfig assembles the cloud-hypervisor VmConfig.
+//
+// The disk-backed rootfs upper share (see rootfsupper.go) is always present.
+//
+// The guest console is a virtio-console (hvc0), not the emulated UART. Every byte
+// written to an 8250/pl011 traps to the VMM, and a kata guest prints ~340 lines
+// before the agent listens, so the UART — not the kernel's work — dominated cold
+// boot: measured host-launch to the agent's ttrpc accept, 1.24s -> 0.39s on a GKE
+// amd64 node and 21.6s -> 1.9s on a nested-virt arm64 kind node. What that costs is
+// the earliest messages: hvc0 only exists once virtio-console probes, so the memory
+// map, CPU features and ACPI lines never reach the log. guestDebug adds the UART back
+// with earlycon (and pays the ~800ms) for diagnosing a guest that dies before then.
+//
+// swiotlb=noforce skips the software bounce buffer.
+func buildVMConfig(id, kernel, image, kparams, consoleLog string, memMiB, vcpus int, debug bool) ch.VmConfig {
+	cmdline := "root=/dev/pmem0p1 rootflags=dax,data=ordered,errors=remount-ro ro rootfstype=ext4 " +
+		"panic=1 no_timer_check noreplace-smp console=hvc0 swiotlb=noforce " +
+		"init=" + kataAgentPath
+	if kparams != "" {
+		cmdline += " " + kparams
+	}
+	if runtime.GOARCH == "amd64" {
+		cmdline += " clocksource=kvm-clock"
+	}
+	serial := &ch.ConsoleConfig{Mode: "Off"}
+	if debug {
+		cmdline += " " + earlyconParam()
+		serial = &ch.ConsoleConfig{Mode: "File", File: kata.SerialLogPath(id)}
+	}
+	return ch.VmConfig{
+		Cpus:    ch.CpusConfig{BootVcpus: int32(vcpus), MaxVcpus: int32(vcpus)},
+		Memory:  ch.MemoryConfig{Size: int64(memMiB) * 1024 * 1024, Shared: true},
+		Payload: ch.PayloadConfig{Kernel: kernel, Cmdline: cmdline},
+		// The guest image is a virtio-pmem device (/dev/pmem0), mounted read-only
+		// with DAX, so its file data stays in the host page cache instead of being copied into guest RAM.
+		Pmem:     []ch.PmemConfig{{ID: guestImagePmemID, File: image, DiscardWrites: true}},
+		Fs:       buildFsConfigs(id),
+		Balloon:  &ch.BalloonConfig{FreePageReporting: true},
+		Platform: &ch.PlatformConfig{NumPciSegments: 2},
+		Rng:      &ch.RngConfig{Src: "/dev/urandom"},
+		Console:  &ch.ConsoleConfig{Mode: "File", File: consoleLog},
+		Serial:   serial,
+		Vsock:    &ch.VsockConfig{Cid: 3, Socket: kata.VsockSocketPath(id)},
+	}
+}
+
+// earlyconParam points the kernel's early console at the UART cloud-hypervisor
+// emulates before virtio-console exists: an ISA port on x86, MMIO on arm64.
+func earlyconParam() string {
+	if runtime.GOARCH == "arm64" {
+		return "earlycon=pl011,mmio,0x09000000"
+	}
+	return "earlycon=uart,io,0x3f8,115200"
+}
+
+// buildFsConfigs returns the VM's virtio-fs device: the unified share hosting
+// container rootfs trees, durable volumes, CSI volumes, and system-info
+// volumes. Sits on PCI segment 1 (the segment buildVMConfig reserves for
+// virtio-fs).
+func buildFsConfigs(id string) []ch.FsConfig {
+	return []ch.FsConfig{{
+		Tag: kata.FsTag, Socket: kata.VirtiofsdSocketPath(id),
+		NumQueues: 1, QueueSize: 1024, PciSegment: 1,
+	}}
+}
+
+// startActorContainers performs the post-boot kata-agent setup the shim normally
+// does at boot: establish the sandbox once (mounting the kataShared virtio-fs base),
+// configure guest networking (eth0 IP/MAC/MTU + routes) once, then start each
+// container on its own overlay rootfs. On failure it dumps guest diagnostics.
+func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentConn, attribution resources.ActorAttribution, vsockPath string, ctrs []actorContainer) error {
+	id := attribution.UID
+	// Establish the agent sandbox + the kataShared virtio-fs mount (every
+	// container's merged rootfs, durable volumes, CSI volumes, and system-info
+	// volumes). All containers share it, so use the first container's hostname.
+	tStart := time.Now()
+	sbCtx, sbCancel := context.WithTimeout(ctx, 20*time.Second)
+	err := ac.CreateSandboxForActor(sbCtx, kata.CreateSandboxOpts{
+		SandboxID: id,
+		Hostname:  ctrs[0].spec.Hostname,
+	})
+	sbCancel()
+	if err != nil {
+		return fmt.Errorf("while creating agent sandbox: %w", err)
+	}
+	tSandbox := time.Now()
+
+	// Configure guest networking (the shim's job): eth0 IP/MAC/MTU, routes, ARP.
+	mtu := uint64(actorTapMTUOf(ctx, s.sandboxNetNS(id), "tap0_kata"))
+	netCtx, netCancel := context.WithTimeout(ctx, 20*time.Second)
+	err = s.configureGuestNetwork(netCtx, ac.AgentClient, mtu)
+	netCancel()
+	if err != nil {
+		if s.guestDebug {
+			dump := kata.DebugConsoleDump(ctx, vsockPath, "ip addr 2>&1; echo '== route =='; ip route 2>&1; echo '== neigh =='; ip neigh 2>&1")
+			slog.ErrorContext(ctx, "guest network config failed; dump", slog.String("dump", dump))
+		}
+		return fmt.Errorf("while configuring guest network: %w", err)
+	}
+
+	tNetwork := time.Now()
+
+	for _, c := range ctrs {
+		if err := s.startRootfsContainer(ctx, ac, attribution, vsockPath, c); err != nil {
+			return err
+		}
+	}
+	slog.InfoContext(ctx, "Agent setup phases", slog.String("id", id),
+		slog.Duration("sandbox", tSandbox.Sub(tStart)),
+		slog.Duration("network", tNetwork.Sub(tSandbox)),
+		slog.Duration("containers", time.Since(tNetwork)),
+		slog.Int("container_count", len(ctrs)))
+	return nil
+}
+
+// startRootfsContainer brings up one container on its host-merged rootfs (the
+// stock kata flow: create + start against shared/<id>/rootfs) and starts
+// forwarding its stdout and stderr and watching for its exit. On failure it
+// dumps the guest's view of the shared tree.
+//
+// Its spec binds every declared volume at its mount path.
+func (s *AteWorkerService) startRootfsContainer(ctx context.Context, ac *agentConn, attribution resources.ActorAttribution, vsockPath string, c actorContainer) error {
+	cCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err := ac.StartRootfsContainer(cCtx, c.id, c.spec)
+	cancel()
+	if err != nil {
+		if s.guestDebug {
+			dump := kata.DebugConsoleDump(ctx, vsockPath,
+				"echo '== shared/containers =='; ls -la /run/kata-containers/shared/containers/ 2>&1 | head -40; "+
+					"echo '== rootfs =='; ls /run/kata-containers/shared/containers/"+c.id+"/rootfs/ 2>&1 | head; "+
+					"echo '== mounts =='; grep -E 'kata|virtiofs' /proc/mounts 2>&1")
+			slog.ErrorContext(ctx, "rootfs container failed; dump", slog.String("container", c.name), slog.String("dump", dump))
+		}
+		return fmt.Errorf("while starting rootfs container %q: %w", c.name, err)
+	}
+	s.watchContainer(ac, attribution, c.id, c.name)
+	return nil
+}
+
+// agentConn pairs a guest's *kata.AgentClient with the WaitGroup for the
+// goroutines that forward and watch its containers over it (see
+// watchContainer). Close shuts the client and waits for those goroutines to
+// exit. Nothing starts a watch after Close begins: both run on the RPC
+// goroutine or under the actor's lock.
+type agentConn struct {
+	*kata.AgentClient
+	logWG sync.WaitGroup
+}
+
+func newAgentConn(ac *kata.AgentClient) *agentConn {
+	return &agentConn{AgentClient: ac}
+}
+
+// Close shuts the underlying AgentClient to unblock live stream reads and waits
+// for the forwarding goroutines to exit. Safe to call more than once.
+func (c *agentConn) Close() error {
+	err := c.AgentClient.Close()
+	c.logWG.Wait()
+	return err
+}
+
+// errGuestStopped reports that the micro-VM stopped before the kata-agent
+// answered. Callers that can start over (a cold boot has no observable side
+// effects until the agent runs the containers) retry on it.
+var errGuestStopped = errors.New("micro-VM stopped before the kata-agent answered")
+
+// Bounds on the kata-agent dial poll. What they set is the window between the agent
+// starting to listen and us noticing: an attempt already in flight when the agent
+// comes up cannot succeed (cloud-hypervisor has answered that CONNECT), so the wait
+// is the attempt plus the interval.
+//
+// They were 5s and 500ms, i.e. one attempt a second. What dominates this phase is
+// the guest not listening yet — measured at 1.37s on GKE — so the poll should cost
+// a fraction of that, not add half a second of its own.
+const (
+	agentDialAttemptTimeout = 300 * time.Millisecond
+	agentDialInterval       = 20 * time.Millisecond
+)
+
+// dialAgentRetry polls DialAgent until the kata-agent answers the hybrid-vsock
+// CONNECT (the socket file exists as soon as cloud-hypervisor boots, but the agent
+// only listens once the guest's init reaches it) or the overall timeout elapses.
+//
+// Poll fast. A failed attempt is cheap — cloud-hypervisor answers the CONNECT of a
+// port nothing is listening on straight away — while a slow poll adds its whole
+// interval to every cold boot, for nothing.
+//
+// A dial that fails with ENOENT ends the poll immediately as errGuestStopped:
+// callers wait for the socket to appear before dialing, and cloud-hypervisor
+// unlinks it when the VM stops (virtio-vsock device shutdown), so a socket that
+// has gone missing means the guest died. Polling on would only spend the rest
+// of the timeout to report a bare "no such file or directory".
+func dialAgentRetry(ctx context.Context, vsockPath string, timeout time.Duration) (*agentConn, error) {
+	deadline := time.Now().Add(timeout)
+	start := time.Now()
+	var lastErr error
+	for attempt := 1; ; attempt++ {
+		dctx, cancel := context.WithTimeout(ctx, agentDialAttemptTimeout)
+		ac, err := kata.DialAgent(dctx, vsockPath)
+		cancel()
+		if err == nil {
+			slog.InfoContext(ctx, "kata-agent answered", slog.Int("attempts", attempt),
+				slog.Duration("elapsed", time.Since(start)))
+			return newAgentConn(ac), nil
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("%w (cloud-hypervisor removed %q): %w", errGuestStopped, vsockPath, err)
+		}
+		if lastErr == nil {
+			// The first failure is the interesting one: it says why the agent is not
+			// answering yet. Later attempts repeat it until it succeeds.
+			slog.DebugContext(ctx, "kata-agent not answering yet", slog.Any("err", err),
+				slog.Duration("attempt_took", time.Since(start)))
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return nil, lastErr
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(agentDialInterval):
+		}
+	}
+}
+
+// logGuestBootDiagnostics dumps what the host recorded about a guest that never
+// reached the kata-agent: the console tail, where a guest-side panic or an early
+// power-off shows up, and each virtiofsd's log — cloud-hypervisor stops the VM
+// when a vhost-user backend dies, and that leaves the console silent.
+func logGuestBootDiagnostics(ctx context.Context, actorUID, consoleLog string) {
+	for _, l := range []struct{ name, path string }{
+		{"console", consoleLog},
+		{"serial", kata.SerialLogPath(actorUID)},
+		{"virtiofsd", virtiofsdLogPath(actorUID)},
+	} {
+		b, err := os.ReadFile(l.path)
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		slog.ErrorContext(ctx, "agent dial failed; guest boot diagnostics",
+			slog.String("log", l.name), slog.String("tail", tailString(string(b), 3000)))
+	}
+}
+
+// virtiofsdLogPath is where the overlay RO lower's virtiofsd logs, under the
+// actor's VM dir alongside the sockets and the guest console.
+func virtiofsdLogPath(id string) string { return filepath.Join(kata.VMDir(id), "virtiofsd.log") }
+
+// tailString returns the last n bytes of s (for logging a serial-console tail).
+func tailString(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
+}
+
+// configureGuestNetwork replicates the kata shim's guest network setup over the
+// agent: configure eth0 (IP/MAC/MTU), install the connected + default routes, and
+// pin the gateway's neighbor entry to its fixed MAC (so a restored guest's
+// frozen entry stays valid).
+func (s *AteWorkerService) configureGuestNetwork(ctx context.Context, ac *kata.AgentClient, mtu uint64) error {
+	addresses := []*agentpb.IPAddress{{Family: agentpb.IPFamily_v4, Address: actornet.ActorVethIP, Mask: "30"}}
+	routes := []*agentpb.Route{
+		{Dest: actornet.ActorVethSubnet, Device: actornet.ActorVethName, Scope: uint32(unix.RT_SCOPE_LINK), Family: agentpb.IPFamily_v4},
+		{Dest: "", Gateway: actornet.ActorVethGateway, Device: actornet.ActorVethName, Family: agentpb.IPFamily_v4},
+	}
+	neighbors := []*agentpb.ARPNeighbor{
+		{
+			ToIPAddress: &agentpb.IPAddress{Family: agentpb.IPFamily_v4, Address: actornet.ActorVethGateway},
+			Device:      actornet.ActorVethName, Lladdr: gatewayMAC, State: unix.NUD_PERMANENT,
+		},
+	}
+	if s.families.Has(actornet.IPv6) {
+		addresses = append(addresses, &agentpb.IPAddress{Family: agentpb.IPFamily_v6, Address: actornet.ActorVethIPv6, Mask: "126"})
+		routes = append(routes,
+			&agentpb.Route{Dest: actornet.ActorVethIPv6Subnet, Device: actornet.ActorVethName, Scope: uint32(unix.RT_SCOPE_LINK), Family: agentpb.IPFamily_v6},
+			&agentpb.Route{Dest: "", Gateway: actornet.ActorVethIPv6Gateway, Device: actornet.ActorVethName, Family: agentpb.IPFamily_v6},
+		)
+		neighbors = append(neighbors, &agentpb.ARPNeighbor{
+			ToIPAddress: &agentpb.IPAddress{Family: agentpb.IPFamily_v6, Address: actornet.ActorVethIPv6Gateway},
+			Device:      actornet.ActorVethName, Lladdr: gatewayMAC, State: unix.NUD_PERMANENT,
+		})
+	}
+	iface := &agentpb.Interface{
+		Device:      actornet.ActorVethName,
+		Name:        actornet.ActorVethName,
+		HwAddr:      actorGuestMAC,
+		Mtu:         mtu,
+		IPAddresses: addresses,
+	}
+	if s.families.Has(actornet.IPv6) {
+		// The point-to-point link uses permanent neighbors, so NOARP also avoids
+		// freezing a tentative IPv6 address into the golden snapshot during DAD.
+		iface.RawFlags = unix.IFF_NOARP
+		if err := ac.UpdateInterface(ctx, &agentpb.Interface{
+			Device: iface.Device, Name: iface.Name, HwAddr: iface.HwAddr, Mtu: iface.Mtu, RawFlags: iface.RawFlags,
+		}); err != nil {
+			return err
+		}
+	}
+	if err := ac.UpdateInterface(ctx, iface); err != nil {
+		return err
+	}
+	if err := ac.UpdateRoutes(ctx, routes); err != nil {
+		return err
+	}
+	return ac.AddARPNeighbors(ctx, neighbors)
+}
+
+// waitForFile polls for path to exist, up to d. Used to wait for the kata-agent
+// hybrid-vsock socket the shim creates during VM boot before dialing it.
+func waitForFile(path string, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// slogWriter adapts an io.Writer to slog at info level, capturing the
+// cloud-hypervisor process's stdout/stderr into the worker logs.
+type slogWriter struct{ ctx context.Context }
+
+func (w slogWriter) Write(p []byte) (int, error) {
+	slog.InfoContext(w.ctx, "cloud-hypervisor", slog.String("out", string(p)))
+	return len(p), nil
+}

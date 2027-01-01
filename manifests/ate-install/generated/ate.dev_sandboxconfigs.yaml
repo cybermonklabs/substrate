@@ -135,6 +135,20 @@ spec:
                         schema is intentionally generic; per-class requirements are enforced by
                         a ValidatingAdmissionPolicy.
                       type: object
+                    capabilities:
+                      description: |-
+                        capabilities are worker capability tokens that this version's sandbox
+                        supports and that a worker cannot know on its own, such as
+                        user-namespaces-v1 for a microVM guest whose kata-agent can create a
+                        container in a user namespace. A worker declares them for this
+                        version's runtime.
+                      items:
+                        maxLength: 63
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                      maxItems: 16
+                      type: array
+                      x-kubernetes-list-type: set
                     name:
                       description: |-
                         name identifies this version within its SandboxConfig. It is a DNS label

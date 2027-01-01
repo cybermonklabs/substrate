@@ -100,6 +100,15 @@ Unset or empty means no gates. CI must pass it, even if only as empty, so a
 lane that forgets cannot silently skip every preview test; see
 [preview.go](preview.go).
 
+On microVM, `internal/e2e/suites/usernamespaces` runs its actors only when
+the default version of the install's microVM `SandboxConfig` lists
+`user-namespaces-v1`, for a guest whose kata-agent can create a container in a
+user namespace. The stock Kata guest cannot. Pass
+`--microvm-guest-user-namespaces=true` or `=false` to say which the install
+has. The suite fails when the flag and the `SandboxConfig` disagree, and in CI
+when the flag is missing. Without a capable guest it still checks which
+workers declare the capability.
+
 ## GCS-only suites
 
 `internal/e2e/suites/snapshotcredentials` runs only against an install that

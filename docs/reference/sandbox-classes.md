@@ -23,6 +23,7 @@ An [`ActorTemplate`](api-guide.md#2-actortemplate-the-workload-blueprint) select
 | Minimum `limits.memoryBytes` | None enforced by worker | `128 MiB` (`134217728` bytes) |
 | Per-container limits (`containers[].resources.limits`) | Accepted in the API, ignored at runtime | Enforced via guest cgroups (`cpuMillicores` floored at 10) |
 | `VOLUMES` and `ROOTFS` snapshot format | `runsc` filesystem checkpoint bundles (`fs/`, `rootfs/`) | Tar archives of the host directories |
+| `hostUsers: false` ([User Namespaces](api-guide.md#user-namespaces-hostusers)) | A `/sys/fs/cgroup` with the Sentry's own cgroup controllers, which stay writable. The containers keep the Sentry's IDs, and nothing is masked either way | A read-only `/sys/fs/cgroup`, and a user namespace per container, mapped from guest ID 65536 up, with virtiofsd shifting file owners to match. Needs a guest whose kata-agent can create it, listed with `capabilities: [user-namespaces-v1]` on its `SandboxConfig` version |
 
 ## CPU Count and Throttling
 
@@ -57,7 +58,7 @@ Volumes cannot mount at `/dev`, or at or under `/dev/pts`, `/proc`, or `/sys`.
 
 ## Snapshots (`VOLUMES`, `ROOTFS`, and `MEMORY`)
 
-On both classes, a `MEMORY` restore prefers a worker that offers a runtime compatible with the snapshot's `sandboxRuntime`. If none of those workers has room, a durable snapshot restores its `ROOTFS` state on any eligible worker of the same class and cold-boots under that worker's default runtime. See `sandboxRuntime` in [Snapshot Storage Layout](api-guide.md#snapshot-storage-layout).
+On both classes, a `MEMORY` restore prefers a worker that offers a runtime compatible with the snapshot's `sandboxRuntime`. If none of those workers has room, a durable snapshot restores its `ROOTFS` state on any eligible worker of the same class and cold-boots under that worker's default runtime. Either runtime counts only if it has every worker capability the actor requires, declared on the runtime or on its sandbox class. See `sandboxRuntime` in [Snapshot Storage Layout](api-guide.md#snapshot-storage-layout).
 
 How `VOLUMES` and `ROOTFS` state is stored differs by class:
 
