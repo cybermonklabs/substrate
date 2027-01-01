@@ -501,10 +501,11 @@ message Snapshot {
 // restore a snapshot. Callers must not parse or depend on token names as a
 // stable API contract.
 //
-// A worker matches when the `declared_capabilities.supported` field on its
-// WorkerSandboxClass entry for the snapshot's sandbox class contains every
-// token in `required` by exact string equality. The worker may declare
-// additional tokens.
+// A worker matches when each token in `required` is, by exact string
+// equality, in the `declared_capabilities.supported` field of its
+// WorkerSandboxClass entry for the snapshot's sandbox class or in the
+// `capabilities.supported` field of the runtime that restores the snapshot.
+// The worker may declare additional tokens.
 message SnapshotCapabilities {
   // Set of opaque capability tokens required by the snapshot's data or format.
   // When unset or empty, any worker of the snapshot's sandbox class can
@@ -1748,6 +1749,31 @@ message ActorTemplate {
   EgressPolicyTemplate golden_egress_policy = 9
       [ (field).preview_gate.name = "GoldenEgressPolicy" ];
 
+  // host_users selects whether the containers run with the sandbox kernel's
+  // own user IDs (`true`, the default when unset) or in a user namespace
+  // (`false`), like the Kubernetes Pod field `hostUsers`.
+  //
+  // With `false`, a container may set `proc_mount` to
+  // `PROC_MOUNT_TYPE_UNMASKED`, and each container gets a `/sys/fs/cgroup`
+  // mount, so tools such as rootless Docker run inside the actor. On microVM
+  // the mount is read-only. On gVisor, runsc mounts the Sentry's own cgroup
+  // controllers there, and they stay writable.
+  //
+  // On microVM, each container also gets a new user namespace in the guest.
+  // Each of these namespaces maps user and group IDs 0 to 4294836223 to the
+  // guest kernel's IDs from 65536 up. Root in a container then holds its
+  // capabilities over the container's own namespaces only, not over guest
+  // kernel settings such as `core_pattern`. The files of the containers and
+  // their volumes show the owners the node records, and the range covers the
+  // subordinate IDs that rootless tools read from `/etc/subuid` and
+  // `/etc/subgid`. On gVisor, the containers keep the Sentry's user
+  // namespace: the Sentry is the actor's own kernel and has no such settings.
+  //
+  // +k8s:ifDisabled(UserNamespaces)=+k8s:forbidden
+  // +k8s:optional
+  optional bool host_users = 10
+      [ (field).preview_gate.name = "UserNamespaces" ];
+
   // +k8s:optional
   ActorTemplateStatus status = 7;
 }
@@ -1931,6 +1957,19 @@ message Container {
   //
   // +k8s:optional
   ResourceRequirements resources = 9;
+
+  // devices lists devices of the actor's sandbox kernel to create in the
+  // container: `/dev/fuse` and `/dev/net/tun`. They are devices of the guest
+  // kernel on microVM and of the Sentry on gVisor, not of the node, so they
+  // give the container no access outside its actor.
+  //
+  // +k8s:ifDisabled(ContainerDevices)=+k8s:forbidden
+  // +k8s:optional
+  // +k8s:maxItems=16
+  // +k8s:listType=set
+  // +k8s:customValidation # one of resources.AllowedDevicePaths
+  repeated string devices = 10
+      [ (field).preview_gate.name = "ContainerDevices" ];
 }
 
 // SecurityContext holds security settings for a container's process,
@@ -1971,6 +2010,35 @@ message SecurityContext {
   // +k8s:listType=set
   // +k8s:eachVal=+k8s:minimum=0
   repeated int32 supplemental_groups = 4;
+
+  // proc_mount selects how much of `/proc` and `/sys` the runtime masks, like
+  // the Kubernetes `procMount` field. Unset means `PROC_MOUNT_TYPE_DEFAULT`.
+  // `PROC_MOUNT_TYPE_UNMASKED` requires the template's `host_users` to be
+  // `false`.
+  //
+  // +k8s:ifDisabled(UserNamespaces)=+k8s:forbidden
+  // +k8s:optional
+  // +k8s:minimum=0
+  // +k8s:maximum=2 # keep this in sync with the ProcMountType enum
+  ProcMountType proc_mount = 5
+      [ (field).preview_gate.name = "UserNamespaces" ];
+}
+
+// ProcMountType selects which paths of a container's `/proc` and `/sys` the
+// runtime masks or makes read-only.
+enum ProcMountType {
+  // Not set. Means `PROC_MOUNT_TYPE_DEFAULT`.
+  PROC_MOUNT_TYPE_UNSPECIFIED = 0;
+
+  // The runtime masks paths such as `/proc/kcore` and makes others, such as
+  // `/proc/sys`, read-only.
+  PROC_MOUNT_TYPE_DEFAULT = 1;
+
+  // The runtime masks no path and makes no path read-only, so the container
+  // can mount a new `/proc` and `/sys` for nested containers. Allowed only in
+  // a user namespace, where the kernel itself keeps the container from the
+  // sandbox kernel's settings.
+  PROC_MOUNT_TYPE_UNMASKED = 2;
 }
 
 // Capabilities adjusts a container's Linux capabilities relative to the
@@ -2602,6 +2670,11 @@ message CreateActorRequest {
   //
   // +k8s:required
   Actor actor = 1;
+
+  // Optional per-create controls.
+  //
+  // +k8s:optional
+  CreateOptions options = 2;
 }
 
 // Request to update mutable fields on an existing Actor.
@@ -3146,6 +3219,20 @@ message DeleteExternalVolumeReferencePolicyRequest {
   DeleteOptions options = 3;
 }
 
+// CreateOptions are the optional controls a Create request may carry.
+message CreateOptions {
+  // A lowercase UUID the client picks to identify this create. If a resource
+  // with the same `atespace` and `name` exists and was created with this
+  // `request_id`, the create returns that resource as it is now, so a retry
+  // after a lost response succeeds. Otherwise the create runs as usual. The ID
+  // is kept with the resource, so once the resource is deleted, a retry
+  // creates a new one. Empty skips the check.
+  //
+  // +k8s:optional
+  // +k8s:format=k8s-uuid
+  string request_id = 1;
+}
+
 // DeleteOptions are the optional guards a Delete request may carry.
 message DeleteOptions {
   // Delete only if the resource is still at this version, that is, unchanged
@@ -3537,8 +3624,9 @@ message WorkerSandboxClass {
 // a worker's sandbox class. Callers must not parse or depend on token names
 // as a stable API contract.
 //
-// A worker matches a snapshot of this sandbox class when `supported` contains
-// every token in `Snapshot.capabilities.required` by exact string equality.
+// A worker matches a snapshot of this sandbox class when each token in
+// `Snapshot.capabilities.required` is, by exact string equality, in the
+// class's `supported` or in that of the runtime that restores the snapshot.
 // The worker may declare additional tokens.
 message WorkerCapabilities {
   // Set of opaque capability tokens this worker can restore. When unset or
@@ -3573,6 +3661,14 @@ message WorkerSandboxRuntime {
   //
   // +k8s:optional
   RuntimeOverhead actor_overhead = 2;
+
+  // Capabilities an Actor has under this runtime on top of the
+  // WorkerSandboxClass entry's declared_capabilities, such as a guest's. An
+  // Actor placed on the Worker needs each required token in one of the two
+  // lists, on the runtime it starts or restores under.
+  //
+  // +k8s:optional
+  WorkerCapabilities capabilities = 3;
 
   // (-- TODO: Add an informational SandboxConfig version name (e.g. "gvisor-2")
   // once workers report one. --)

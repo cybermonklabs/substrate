@@ -312,7 +312,7 @@ func TestSandboxConfigSandboxClassDefault(t *testing.T) {
 	if err := k8sClient.Create(ctx, sc); err != nil {
 		t.Fatalf("Create() unexpected error: %v", err)
 	}
-	t.Cleanup(func() { _ = k8sClient.Delete(ctx, sc) })
+	t.Cleanup(func() { _ = k8sClient.Delete(context.WithoutCancel(ctx), sc) })
 
 	if sc.Spec.SandboxClass != SandboxClassGvisor {
 		t.Errorf("SandboxClass = %q, want %q", sc.Spec.SandboxClass, SandboxClassGvisor)
@@ -325,7 +325,7 @@ func TestSandboxConfigUpdateRemovingDefaultVersion(t *testing.T) {
 	if err := k8sClient.Create(ctx, sc); err != nil {
 		t.Fatalf("Create() unexpected error: %v", err)
 	}
-	t.Cleanup(func() { _ = k8sClient.Delete(ctx, sc) })
+	t.Cleanup(func() { _ = k8sClient.Delete(context.WithoutCancel(ctx), sc) })
 
 	// Dropping the version defaultVersion names must be denied.
 	sc.Spec.Versions = sc.Spec.Versions[1:]

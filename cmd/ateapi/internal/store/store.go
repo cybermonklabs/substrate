@@ -73,12 +73,18 @@ var (
 type Interface interface {
 	// Stores a new actor in suspended state and returns the stored resource with
 	// server-assigned metadata (uid, version, timestamps). The input is not
-	// mutated. Returns ErrAlreadyExists if key is taken, or
+	// mutated. A non-empty requestID is kept with the actor for
+	// GetActorByRequestID. Returns ErrAlreadyExists if key is taken, or
 	// ErrFailedPrecondition if the actor's atespace does not exist.
-	CreateActor(ctx context.Context, actor *ateapi.Actor) (*ateapi.Actor, error)
+	CreateActor(ctx context.Context, actor *ateapi.Actor, requestID string) (*ateapi.Actor, error)
 
 	// Fetches an actor by reference. Returns ErrNotFound if missing.
 	GetActor(ctx context.Context, actorRef resources.ActorRef) (*ateapi.Actor, error)
+
+	// Fetches the actor at actorRef if CreateActor stored it with requestID.
+	// Returns ErrNotFound if it is missing or was created with another request
+	// ID or none.
+	GetActorByRequestID(ctx context.Context, actorRef resources.ActorRef, requestID string) (*ateapi.Actor, error)
 
 	// Lists actors in the given atespace (scoped scan), or across ALL atespaces if atespace is
 	// empty.

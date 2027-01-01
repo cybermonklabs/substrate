@@ -114,7 +114,7 @@ func TestCapabilityRequirement(t *testing.T) {
 					DeclaredCapabilities: caps,
 				}},
 			}
-			if got := req.WorkerMatches(status, "gvisor"); got != tt.want {
+			if got := req.WorkerMatches(status, "gvisor", nil); got != tt.want {
 				t.Errorf("WorkerMatches() = %v, want %v", got, tt.want)
 			}
 		})
@@ -122,14 +122,14 @@ func TestCapabilityRequirement(t *testing.T) {
 
 	t.Run("worker without sandbox classes", func(t *testing.T) {
 		req := NewCapabilityRequirement([]string{"erofs-v1"})
-		if req.WorkerMatches(nil, "gvisor") {
+		if req.WorkerMatches(nil, "gvisor", nil) {
 			t.Errorf("WorkerMatches(nil) = true, want false")
 		}
-		if req.WorkerMatches(&ateapi.WorkerStatus{}, "gvisor") {
+		if req.WorkerMatches(&ateapi.WorkerStatus{}, "gvisor", nil) {
 			t.Errorf("WorkerMatches(empty) = true, want false")
 		}
 		var empty CapabilityRequirement
-		if !empty.WorkerMatches(nil, "gvisor") {
+		if !empty.WorkerMatches(nil, "gvisor", nil) {
 			t.Errorf("empty.WorkerMatches(nil) = false, want true")
 		}
 	})
@@ -148,14 +148,31 @@ func TestCapabilityRequirement(t *testing.T) {
 				},
 			},
 		}
-		if !req.WorkerMatches(status, "microvm") {
+		if !req.WorkerMatches(status, "microvm", nil) {
 			t.Errorf("WorkerMatches(microvm) = false, want true")
 		}
-		if req.WorkerMatches(status, "gvisor") {
+		if req.WorkerMatches(status, "gvisor", nil) {
 			t.Errorf("WorkerMatches(gvisor) = true, want false")
 		}
-		if req.WorkerMatches(status, "unknown") {
+		if req.WorkerMatches(status, "unknown", nil) {
 			t.Errorf("WorkerMatches(unknown) = true, want false")
+		}
+	})
+
+	t.Run("counts the capabilities of the runtime the actor runs under", func(t *testing.T) {
+		req := NewCapabilityRequirement([]string{"erofs-v1", "guest-v1"})
+		status := &ateapi.WorkerStatus{
+			SandboxClasses: []*ateapi.WorkerSandboxClass{{
+				SandboxClass:         "microvm",
+				DeclaredCapabilities: &ateapi.WorkerCapabilities{Supported: []string{"erofs-v1"}},
+			}},
+		}
+		capable := &ateapi.WorkerSandboxRuntime{Capabilities: &ateapi.WorkerCapabilities{Supported: []string{"guest-v1"}}}
+		if !req.WorkerMatches(status, "microvm", capable) {
+			t.Errorf("WorkerMatches(capable runtime) = false, want true")
+		}
+		if req.WorkerMatches(status, "microvm", &ateapi.WorkerSandboxRuntime{}) {
+			t.Errorf("WorkerMatches(runtime without guest-v1) = true, want false")
 		}
 	})
 }

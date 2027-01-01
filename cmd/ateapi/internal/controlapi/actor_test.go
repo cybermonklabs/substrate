@@ -792,7 +792,7 @@ func TestUpdateActor_DeleteRecreateRace(t *testing.T) {
 				Metadata:      &ateapi.ResourceMetadata{Atespace: testAtespace, Name: testActorID},
 				ActorTemplate: &ateapi.ObjectRef{Atespace: "ns1", Name: "tmpl1"},
 				Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
-			})
+			}, "")
 			if err != nil {
 				t.Fatalf("racing writer: recreate CreateActor: %v", err)
 			}
@@ -1038,7 +1038,7 @@ func TestCreateActor_GoldenTagDefault(t *testing.T) {
 				actor.SourceTag = &ateapi.ObjectRef{Atespace: ref.Atespace, Name: "explicit"}
 			}
 			svc := &ServiceImpl{gates: testGates, store: persistence}
-			created, err := svc.CreateActor(ctx, actor)
+			created, err := svc.CreateActor(ctx, actor, "")
 			if apierror.Code(err) != wantCode {
 				t.Fatalf("CreateActor = %v, want %v", err, wantCode)
 			}
@@ -1078,6 +1078,104 @@ func TestCreateActor_GoldenTagDefault(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCreateActor_RequestID checks that a create carrying the request ID the
+// existing actor was created with returns that actor as it is now, and that
+// any other create of the name is refused.
+func TestCreateActor_RequestID(t *testing.T) {
+	const (
+		requestID = "5f0c2a8e-3b1d-4e7a-9c64-2d8b1f0e7a35"
+		otherID   = "9a3e6c1f-8d2b-4f50-a7e4-6b1c0d9f2e84"
+	)
+	for _, tc := range []struct {
+		name string
+		// retryID is the request ID of the second create.
+		retryID string
+		// raced hides the actor from the second create's first lookup, as
+		// when it reads before the create it repeats commits.
+		raced bool
+		// deleteTemplate deletes the actor's template before the second
+		// create, which then cannot build the actor again.
+		deleteTemplate bool
+		// updated changes the stored actor before the second create, and
+		// sends that create another worker_selector.
+		updated  bool
+		wantCode codes.Code
+	}{
+		{name: "same request ID", retryID: requestID, wantCode: codes.OK},
+		{name: "same request ID, raced", retryID: requestID, raced: true, wantCode: codes.OK},
+		{name: "same request ID, template deleted", retryID: requestID, deleteTemplate: true, wantCode: codes.OK},
+		{name: "same request ID, actor updated", retryID: requestID, updated: true, wantCode: codes.OK},
+		{name: "another request ID", retryID: otherID, wantCode: codes.AlreadyExists},
+		{name: "no request ID", wantCode: codes.AlreadyExists},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			persistence := newTestPersistence(t)
+			tmpl := seedSubstrateTemplate(t, ctx, persistence, "tmpl")
+			request := func(id string) *ateapi.CreateActorRequest {
+				return &ateapi.CreateActorRequest{
+					Actor: &ateapi.Actor{
+						Metadata:      &ateapi.ResourceMetadata{Atespace: "team-a", Name: "actor"},
+						ActorTemplate: resources.ActorTemplateRefFromActorTemplate(tmpl).ToObjectRef(),
+					},
+					Options: &ateapi.CreateOptions{RequestId: id},
+				}
+			}
+			svc := &RPCService{gates: testGates, impl: newServiceImpl(persistence, testGates)}
+			created, err := svc.CreateActor(ctx, request(requestID))
+			if err != nil {
+				t.Fatalf("first CreateActor: %v", err)
+			}
+			if tc.deleteTemplate {
+				if _, err := persistence.DeleteActorTemplate(ctx, resources.ActorTemplateRefFromActorTemplate(tmpl), store.Precondition{}); err != nil {
+					t.Fatalf("DeleteActorTemplate: %v", err)
+				}
+			}
+			want, retry := created, request(tc.retryID)
+			if tc.updated {
+				precondition := store.Precondition{UID: created.GetMetadata().GetUid(), Version: created.GetMetadata().GetVersion()}
+				want, err = persistence.UpdateActor(ctx, resources.ActorRefFromActor(created), precondition, func(toUpdate *ateapi.Actor) error {
+					toUpdate.WorkerSelector = &ateapi.Selector{MatchLabels: map[string]string{"tier": "gpu"}}
+					return nil
+				})
+				if err != nil {
+					t.Fatalf("UpdateActor: %v", err)
+				}
+				retry.Actor.WorkerSelector = &ateapi.Selector{MatchLabels: map[string]string{"tier": "cpu"}}
+			}
+
+			st := persistence
+			if tc.raced {
+				st = &racedStore{Interface: persistence}
+			}
+			svc = &RPCService{gates: testGates, impl: newServiceImpl(st, testGates)}
+			got, err := svc.CreateActor(ctx, retry)
+			if code := apierror.Code(err); code != tc.wantCode {
+				t.Fatalf("second CreateActor = %v, want %v", err, tc.wantCode)
+			}
+			if err == nil {
+				if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
+					t.Errorf("second CreateActor returned another actor (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+// racedStore misses on the first GetActorByRequestID.
+type racedStore struct {
+	store.Interface
+	missed bool
+}
+
+func (s *racedStore) GetActorByRequestID(ctx context.Context, actorRef resources.ActorRef, requestID string) (*ateapi.Actor, error) {
+	if !s.missed {
+		s.missed = true
+		return nil, store.ErrNotFound
+	}
+	return s.Interface.GetActorByRequestID(ctx, actorRef, requestID)
 }
 
 // TestMarkActorForDeletion checks that ServiceImpl validates the Actor a

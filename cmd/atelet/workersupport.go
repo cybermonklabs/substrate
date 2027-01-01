@@ -238,6 +238,7 @@ func toAteAPISandboxRuntime(in *ateletpb.WorkerSandboxRuntime) *ateapi.WorkerSan
 	return &ateapi.WorkerSandboxRuntime{
 		Version:       toAteAPICompat(in.GetVersion()),
 		ActorOverhead: toAteAPIOverhead(in.GetActorOverhead()),
+		Capabilities:  toAteAPICapabilities(in.GetCapabilities()),
 	}
 }
 
