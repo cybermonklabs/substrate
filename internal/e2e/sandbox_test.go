@@ -77,6 +77,10 @@ var substrateFixtures = []struct {
 		Template: "internal/e2e/fixtures/capabilities/capabilities-templates.yaml.tmpl",
 	}, 3, nil},
 	{SubstrateFixtureManifests{
+		Pool:     "internal/e2e/fixtures/devices/devices.yaml.tmpl",
+		Template: "internal/e2e/fixtures/devices/devices-templates.yaml.tmpl",
+	}, 2, nil},
+	{SubstrateFixtureManifests{
 		Pool:     "internal/e2e/fixtures/testserver/websocket.yaml.tmpl",
 		Template: "internal/e2e/fixtures/testserver/websocket-template.yaml.tmpl",
 	}, 1, nil},

@@ -3078,7 +3078,15 @@ type Container struct {
 	// ActorTemplate. Unset means no limits.
 	//
 	// +k8s:optional
-	Resources     *ResourceRequirements `protobuf:"bytes,9,opt,name=resources,proto3" json:"resources,omitempty"`
+	Resources *ResourceRequirements `protobuf:"bytes,9,opt,name=resources,proto3" json:"resources,omitempty"`
+	// devices are the sandbox kernel's device nodes to create in the container,
+	// from the ActorTemplate.
+	//
+	// +k8s:optional
+	// +k8s:maxItems=16 # matches the template's devices bound
+	// +k8s:listType=set
+	// +k8s:customValidation # one of resources.AllowedDevicePaths
+	Devices       []string `protobuf:"bytes,10,rep,name=devices,proto3" json:"devices,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3172,6 +3180,13 @@ func (x *Container) GetSecurityContext() *SecurityContext {
 func (x *Container) GetResources() *ResourceRequirements {
 	if x != nil {
 		return x.Resources
+	}
+	return nil
+}
+
+func (x *Container) GetDevices() []string {
+	if x != nil {
+		return x.Devices
 	}
 	return nil
 }
@@ -4832,7 +4847,7 @@ const file_internal_proto_ateletpb_atelet_proto_rawDesc = "" +
 	"\vVolumeMount\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"mount_path\x18\x02 \x01(\tR\tmountPath\"\xf7\x02\n" +
+	"mount_path\x18\x02 \x01(\tR\tmountPath\"\x91\x03\n" +
 	"\tContainer\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05image\x18\x02 \x01(\tR\x05image\x12\x18\n" +
@@ -4842,7 +4857,9 @@ const file_internal_proto_ateletpb_atelet_proto_rawDesc = "" +
 	"\fwakeup_probe\x18\x05 \x01(\v2\x13.atelet.WakeupProbeR\vwakeupProbe\x128\n" +
 	"\rvolume_mounts\x18\x06 \x03(\v2\x13.atelet.VolumeMountR\fvolumeMounts\x12B\n" +
 	"\x10security_context\x18\b \x01(\v2\x17.atelet.SecurityContextR\x0fsecurityContext\x12:\n" +
-	"\tresources\x18\t \x01(\v2\x1c.atelet.ResourceRequirementsR\tresources\"\xe9\x01\n" +
+	"\tresources\x18\t \x01(\v2\x1c.atelet.ResourceRequirementsR\tresources\x12\x18\n" +
+	"\adevices\x18\n" +
+	" \x03(\tR\adevices\"\xe9\x01\n" +
 	"\x0fSecurityContext\x128\n" +
 	"\fcapabilities\x18\x01 \x01(\v2\x14.atelet.CapabilitiesR\fcapabilities\x12#\n" +
 	"\vrun_as_user\x18\x02 \x01(\x05H\x00R\trunAsUser\x88\x01\x01\x12%\n" +

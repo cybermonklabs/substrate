@@ -4163,3 +4163,38 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 type staticFleet []*ateapi.Worker
 
 func (f staticFleet) Workers() ([]*ateapi.Worker, error) { return f, nil }
+
+// An actor whose template gives a container devices runs only on a worker
+// that declares support for the field, whether it cold-boots or restores, and
+// keeps its snapshot's own requirements.
+func TestSchedulingConstraints_ContainerDevices(t *testing.T) {
+	const token = resources.ContainerDevicesCapability
+	for _, tt := range []struct {
+		name      string
+		devices   []string
+		snapCaps  []string
+		supported []string
+		want      bool
+	}{
+		{name: "no devices on a worker without the capability", want: true},
+		{name: "devices on a worker without the capability", devices: []string{"/dev/fuse"}, want: false},
+		{name: "devices on a capable worker", devices: []string{"/dev/fuse"}, supported: []string{token}, want: true},
+		{name: "restore keeps the snapshot's requirement", devices: []string{"/dev/fuse"}, snapCaps: []string{"cap-a-v1"}, supported: []string{token}, want: false},
+		{name: "restore on a worker with both", devices: []string{"/dev/fuse"}, snapCaps: []string{"cap-a-v1"}, supported: []string{"cap-a-v1", token}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			actor := &ateapi.Actor{Status: &ateapi.ActorStatus{}}
+			if tt.snapCaps != nil {
+				snap := durableMemorySnapshot(t, testSandboxRuntime())
+				snap.Capabilities = &ateapi.SnapshotCapabilities{Required: tt.snapCaps}
+				snap.ActorTemplateUid = "tmpl-uid"
+				actor.Status.Snapshots = []*ateapi.Snapshot{snap}
+			}
+			tmpl := &ateapi.ActorTemplate{Metadata: &ateapi.ResourceMetadata{Uid: "tmpl-uid"}, Containers: []*ateapi.Container{{Name: "main"}, {Name: "side", Devices: tt.devices}}}
+			c := schedulingConstraints(actor, tmpl)
+			if got := c.RequiredCapabilities.SatisfiedBy(tt.supported); got != tt.want {
+				t.Errorf("requirement satisfied by %v = %v, want %v", tt.supported, got, tt.want)
+			}
+		})
+	}
+}

@@ -80,6 +80,10 @@ const (
 	// startup so rollbacks from a release with AsyncTrash enabled reclaim disk.
 	GateAsyncTrash Gate = "AsyncTrash"
 
+	// GateContainerDevices controls whether an ActorTemplate container may
+	// ask for devices of its actor's sandbox kernel.
+	GateContainerDevices Gate = "ContainerDevices"
+
 	// GateEgressClientCertificates controls HTTPS egress client authentication.
 	GateEgressClientCertificates Gate = "EgressClientCertificates"
 
@@ -134,6 +138,14 @@ var realGates = map[Gate]GateInfo{
 			"Even when disabled, `atelet` sweeps leftover `.trash` entries in the background at startup for rollback safety.",
 		Docs: []DocLink{
 			{Title: "Observability", Path: "../guides/observability.md"},
+		},
+	},
+	GateContainerDevices: {
+		IntroducedIn: "v1.2",
+		ClientOptIn:  true,
+		Description:  "Lets an `ActorTemplate` container ask for the `/dev/fuse` and `/dev/net/tun` devices of its actor's sandbox kernel (`devices`).",
+		Docs: []DocLink{
+			{Title: "Container Devices", Path: "api-guide.md#container-devices-devices"},
 		},
 	},
 	GateEgressClientCertificates: {

@@ -662,3 +662,23 @@ func TestWorkloadSpecFromActorTemplatePropagatesResources(t *testing.T) {
 		t.Errorf("unlimited container Resources = %v, want nil", r)
 	}
 }
+
+// A container's devices reach atelet, and a container without any sends none.
+func TestWorkloadSpecFromActorTemplatePropagatesDevices(t *testing.T) {
+	got, err := workloadSpecFromActorTemplate(&ateapi.ActorTemplate{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "agent-ns", Name: "tmpl-devices"},
+		Containers: []*ateapi.Container{
+			{Name: "devices", Image: "main", Devices: []string{"/dev/net/tun", "/dev/fuse"}},
+			{Name: "plain", Image: "main"},
+		},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("workloadSpecFromActorTemplate failed: %v", err)
+	}
+	if diff := cmp.Diff([]string{"/dev/net/tun", "/dev/fuse"}, got.GetContainers()[0].GetDevices()); diff != "" {
+		t.Errorf("devices mismatch (-want +got):\n%s", diff)
+	}
+	if got := got.GetContainers()[1].GetDevices(); got != nil {
+		t.Errorf("plain container devices = %v, want nil", got)
+	}
+}

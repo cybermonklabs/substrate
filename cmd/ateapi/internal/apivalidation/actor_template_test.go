@@ -1076,6 +1076,25 @@ func TestValidateActorTemplate(t *testing.T) {
 		want:            field.ErrorList{field.Forbidden(actorMetadataItemsPath.Index(0).Child("field"), "")},
 		wantWithPreview: map[string]field.ErrorList{"ActorActivationUIDMetadata": nil},
 	}, {
+		name:            "devices",
+		mutate:          func(tmpl *ateapi.ActorTemplate) { tmpl.Containers[0].Devices = []string{"/dev/net/tun", "/dev/fuse"} },
+		want:            field.ErrorList{field.Forbidden(field.NewPath("containers").Index(0).Child("devices"), "")},
+		wantWithPreview: map[string]field.ErrorList{"ContainerDevices": nil},
+	}, {
+		name:   "unknown device",
+		mutate: func(tmpl *ateapi.ActorTemplate) { tmpl.Containers[0].Devices = []string{"/dev/kvm"} },
+		want:   field.ErrorList{field.Forbidden(field.NewPath("containers").Index(0).Child("devices"), "")},
+		wantWithPreview: map[string]field.ErrorList{"ContainerDevices": {
+			field.NotSupported[string](field.NewPath("containers").Index(0).Child("devices").Index(0), nil, nil),
+		}},
+	}, {
+		name:   "duplicate device",
+		mutate: func(tmpl *ateapi.ActorTemplate) { tmpl.Containers[0].Devices = []string{"/dev/fuse", "/dev/fuse"} },
+		want:   field.ErrorList{field.Forbidden(field.NewPath("containers").Index(0).Child("devices"), "")},
+		wantWithPreview: map[string]field.ErrorList{"ContainerDevices": {
+			field.Duplicate(field.NewPath("containers").Index(0).Child("devices").Index(1), nil),
+		}},
+	}, {
 		name: "cpu above maximum",
 		mutate: func(tmpl *ateapi.ActorTemplate) {
 			tmpl.Containers[0].Resources = &ateapi.ResourceRequirements{Limits: &ateapi.Resources{CpuMillicores: 1000000}}

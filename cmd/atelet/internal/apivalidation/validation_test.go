@@ -1993,6 +1993,20 @@ func TestValidateContainer(t *testing.T) {
 			want: field.ErrorList{field.Required(field.NewPath("security_context", "run_as_group"), "").WithOrigin("dependentRequired")},
 		},
 
+		// Devices.
+		{
+			name: "valid devices",
+			obj:  valid(func(c *ateletpb.Container) { c.Devices = []string{"/dev/net/tun", "/dev/fuse"} }),
+		}, {
+			name: "devices: unknown device rejected",
+			obj:  valid(func(c *ateletpb.Container) { c.Devices = []string{"/dev/kvm"} }),
+			want: field.ErrorList{field.NotSupported[string](field.NewPath("devices").Index(0), nil, nil)},
+		}, {
+			name: "devices: duplicate rejected by the set",
+			obj:  valid(func(c *ateletpb.Container) { c.Devices = []string{"/dev/fuse", "/dev/fuse"} }),
+			want: field.ErrorList{field.Duplicate(field.NewPath("devices").Index(1), nil)},
+		},
+
 		// Resources.
 		{
 			name: "valid limits",

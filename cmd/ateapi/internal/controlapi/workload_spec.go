@@ -113,6 +113,7 @@ func workloadSpecFromActorTemplate(actorTemplate *ateapi.ActorTemplate, volumes 
 			WakeupProbe:     toAteletWakeupProbe(ctr.GetWakeupProbe()),
 			SecurityContext: toAteletSecurityContext(ctr.GetSecurityContext()),
 			Resources:       ctrResources,
+			Devices:         ctr.GetDevices(),
 		}
 		for _, env := range ctr.GetEnv() {
 			ateletCtr.Env = append(ateletCtr.Env, &ateletpb.EnvVar{
