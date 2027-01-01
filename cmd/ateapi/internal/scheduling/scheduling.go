@@ -53,9 +53,9 @@ type Constraints struct {
 	// when unset.
 	MinFidelity ateapi.SnapshotFidelity
 
-	// RequiredCapabilities is the set of snapshot capabilities the runtime
-	// the actor runs under must have, on it or on its sandbox class. Unlike
-	// SnapshotRuntime it is never relaxed.
+	// RequiredCapabilities is the set of capabilities, the snapshot's and the
+	// template's, that the runtime the actor runs under must have, on it or
+	// on its sandbox class. Unlike SnapshotRuntime it is never relaxed.
 	RequiredCapabilities CapabilityRequirement
 
 	// TemplateSelector and ActorSelector must both match the worker's labels.

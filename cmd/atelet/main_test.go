@@ -776,15 +776,19 @@ func TestBuildWorkerWorkloadSpecForwardsWakeupProbe(t *testing.T) {
 	}
 }
 
+// The worker builds each container's spec, and the actor's user namespace,
+// from what atelet forwards.
 func TestBuildWorkerWorkloadSpecForwardsContainerSpecs(t *testing.T) {
 	in := &ateletpb.WorkloadSpec{
-		Containers: []*ateletpb.Container{{Name: "main"}, {Name: "sidecar"}},
+		UserNamespace: true,
+		Containers:    []*ateletpb.Container{{Name: "main"}, {Name: "sidecar"}},
 	}
 	containerSpecs := []*ateworkerpb.ContainerSpec{
 		{Args: []string{"/app", "serve"}},
 		{Args: []string{"/sidecar"}},
 	}
 	want := &ateworkerpb.WorkloadSpec{
+		UserNamespace: true,
 		Containers: []*ateworkerpb.Container{
 			{Name: "main", ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/app", "serve"}}},
 			{Name: "sidecar", ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/sidecar"}}},

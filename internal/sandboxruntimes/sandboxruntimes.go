@@ -14,7 +14,7 @@
 
 // Package sandboxruntimes reads and writes a worker's sandbox runtimes file,
 // which atelet keeps in the worker's directory (nodepath.WorkerPath) as
-// nodepath.SandboxRuntimesFileName.
+// nodepath.SandboxRuntimesV2FileName.
 package sandboxruntimes
 
 import (

@@ -103,6 +103,10 @@ const (
 	// field and snapshots are stored under ate-api-server's
 	// --snapshot-location.
 	GatePerTemplateSnapshotLocation Gate = "PerTemplateSnapshotLocation"
+
+	// GateUserNamespaces controls whether an ActorTemplate may run its
+	// containers in a user namespace.
+	GateUserNamespaces Gate = "UserNamespaces"
 )
 
 // All is the pseudo-gate name that enables every known gate.
@@ -185,6 +189,14 @@ var realGates = map[Gate]GateInfo{
 		Docs: []DocLink{
 			{Title: "Snapshot Storage Layout", Path: "api-guide.md#snapshot-storage-layout"},
 			{Title: "Snapshot storage", Path: "../guides/operator-install.md#snapshot-storage"},
+		},
+	},
+	GateUserNamespaces: {
+		IntroducedIn: "v1.2",
+		ClientOptIn:  true,
+		Description:  "Lets an `ActorTemplate` run its containers in a user namespace (`host_users: false`), as Kubernetes `hostUsers` does.",
+		Docs: []DocLink{
+			{Title: "User Namespaces", Path: "api-guide.md#user-namespaces-hostusers"},
 		},
 	},
 }

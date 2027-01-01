@@ -260,11 +260,21 @@ func TestValidateCreateActorTemplateRequest(t *testing.T) {
 			field.Required(field.NewPath("actor_template", "resources", "limits", "cpu_millicores"), ""),
 			field.Required(field.NewPath("actor_template", "resources", "limits", "memory_bytes"), ""),
 		},
+	}, {
+		"host_users false",
+		&ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
+			tmpl.HostUsers = proto.Bool(false)
+		})},
+		nil,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			want := tt.want
 			var wantWithPreview map[string]field.ErrorList
+			if forbidden := userNamespacesForbidden(tt.req.GetActorTemplate()); forbidden != nil {
+				want = append(forbidden, tt.want...)
+				wantWithPreview = map[string]field.ErrorList{"UserNamespaces": tt.want, "ALL": tt.want}
+			}
 			if tt.req.GetActorTemplate().GetGoldenEgressPolicy() != nil {
 				want = field.ErrorList{field.Forbidden(field.NewPath("actor_template", "golden_egress_policy"), "")}
 				wantWithPreview = map[string]field.ErrorList{"GoldenEgressPolicy": tt.want, "ALL": tt.want}
@@ -355,6 +365,16 @@ func TestValidateCreateActorTemplateRequest_PerTemplateSnapshotLocation(t *testi
 			assertValidateErr(t, ValidateCreateActorTemplateRequest(ctx, gates, req), tt.want)
 		})
 	}
+}
+
+// userNamespacesForbidden returns the errors the UserNamespaces preview gate
+// adds, while off, for the fields of tmpl it covers.
+func userNamespacesForbidden(tmpl *ateapi.ActorTemplate) field.ErrorList {
+	var errs field.ErrorList
+	if tmpl != nil && tmpl.HostUsers != nil {
+		errs = append(errs, field.Forbidden(field.NewPath("actor_template", "host_users"), ""))
+	}
+	return errs
 }
 
 func TestValidateGetActorTemplateRequest(t *testing.T) {
@@ -1087,6 +1107,11 @@ func TestValidateActorTemplate(t *testing.T) {
 			tmpl.Resources = &ateapi.ResourceRequirements{Limits: &ateapi.Resources{CpuMillicores: 1000, MemoryBytes: -1}}
 		},
 		want: field.ErrorList{field.Invalid(field.NewPath("resources", "limits", "memory_bytes"), nil, "").WithOrigin("minimum")},
+	}, {
+		name:            "host_users",
+		mutate:          func(tmpl *ateapi.ActorTemplate) { tmpl.HostUsers = proto.Bool(false) },
+		want:            field.ErrorList{field.Forbidden(field.NewPath("host_users"), "")},
+		wantWithPreview: map[string]field.ErrorList{"UserNamespaces": nil},
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

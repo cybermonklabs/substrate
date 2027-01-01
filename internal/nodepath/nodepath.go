@@ -105,10 +105,16 @@ func WorkerSocketPath(podUID string) string {
 	)
 }
 
-// SandboxRuntimesFileName is the base name of the file in WorkerPath(podUID)
+// SandboxRuntimesV2FileName is the base name of the file in WorkerPath(podUID)
 // where atelet keeps the sandbox runtimes of a worker's pool, a
 // sandboxruntimes.File. A runtime it lists may not have its assets on the
 // node yet.
+const SandboxRuntimesV2FileName = "sandbox-runtimes-v2.json"
+
+// SandboxRuntimesFileName is the base name of the file beside
+// SandboxRuntimesV2FileName that holds the same runtimes without their
+// capabilities, for a worker of the previous release. That worker rejects
+// fields it does not know.
 const SandboxRuntimesFileName = "sandbox-runtimes.json"
 
 // WorkerSandboxRuntimesPath is the path of the sandbox runtimes file atelet
@@ -116,7 +122,7 @@ const SandboxRuntimesFileName = "sandbox-runtimes.json"
 func WorkerSandboxRuntimesPath(podUID string) string {
 	return filepath.Join(
 		WorkerPath(podUID),
-		SandboxRuntimesFileName,
+		SandboxRuntimesV2FileName,
 	)
 }
 

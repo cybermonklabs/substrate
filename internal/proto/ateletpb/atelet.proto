@@ -669,6 +669,12 @@ message WorkloadSpec {
   // +k8s:listType=map
   // +k8s:listMapKey=name
   repeated Volume volumes = 2;
+
+  // user_namespace runs the containers in a user namespace: the template's
+  // `host_users` is `false`.
+  //
+  // +k8s:optional
+  bool user_namespace = 3;
 }
 
 message DurableDirVolumeSource {

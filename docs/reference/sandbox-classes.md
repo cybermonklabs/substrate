@@ -23,6 +23,7 @@ An [`ActorTemplate`](api-guide.md#2-actortemplate-the-workload-blueprint) select
 | Minimum `limits.memoryBytes` | None enforced by worker | `128 MiB` (`134217728` bytes) |
 | Per-container limits (`containers[].resources.limits`) | Accepted in the API, ignored at runtime | Enforced via guest cgroups (`cpuMillicores` floored at 10) |
 | `VOLUMES` and `ROOTFS` snapshot format | `runsc` filesystem checkpoint bundles (`fs/`, `rootfs/`) | Tar archives of the host directories |
+| `hostUsers: false` ([User Namespaces](api-guide.md#user-namespaces-hostusers)) | A `/sys/fs/cgroup` with the Sentry's own cgroup controllers, which stay writable. The containers keep the Sentry's IDs, and nothing is masked either way | A read-only `/sys/fs/cgroup`, and a user namespace per container, mapped from guest ID 65536 up, with virtiofsd shifting file owners to match. Needs a guest whose kata-agent can create it, listed with `capabilities: [user-namespaces-v1]` on its `SandboxConfig` version |
 
 ## CPU Count and Throttling
 
