@@ -55,6 +55,9 @@ type MicroVMOptions struct {
 	// staged into the share.
 	ActorDirs     *ateworkerpb.ActorDirs
 	ContainerName string
+	// UnmaskedProc leaves out the masked and read-only paths. It needs
+	// UserNamespace.
+	UnmaskedProc bool
 	// UserNamespace runs the container in a new user namespace in the guest,
 	// mapped by userNamespaceMappings. Each of the actor's containers gets its
 	// own namespace, all with the same mapping.
@@ -68,7 +71,13 @@ type MicroVMOptions struct {
 // errors on a bind it cannot place in the guest.
 //
 // With o.UserNamespace it adds a user namespace.
+// With o.UnmaskedProc it leaves out the masked and read-only paths. It errors
+// on o.UnmaskedProc without o.UserNamespace, where container root would hold
+// guest root's power over the guest kernel's settings.
 func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
+	if o.UnmaskedProc && !o.UserNamespace {
+		return fmt.Errorf("an unmasked /proc needs a user namespace")
+	}
 	for i := range spec.Mounts {
 		m := &spec.Mounts[i]
 		if m.Type != "bind" {
@@ -89,8 +98,10 @@ func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 	}
 	// Mask each directory with a read-only tmpfs, as runc's maskDir does.
 	// https://github.com/opencontainers/runc/blob/7d36b05953ebb377900a0a565d8b0754e464be0b/libcontainer/rootfs_linux.go#L1338-L1350
-	for _, dir := range guestMaskedDirPaths(runtime.GOARCH) {
-		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dir, Type: "tmpfs", Source: "tmpfs", Options: []string{"ro", "nr_blocks=1", "nr_inodes=1"}})
+	if !o.UnmaskedProc {
+		for _, dir := range guestMaskedDirPaths(runtime.GOARCH) {
+			spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dir, Type: "tmpfs", Source: "tmpfs", Options: []string{"ro", "nr_blocks=1", "nr_inodes=1"}})
+		}
 	}
 
 	if spec.Linux == nil {
@@ -114,9 +125,12 @@ func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 		spec.Linux.Sysctl["net.ipv4.ping_group_range"] = "0 2147483647"
 	}
 	// gVisor needs neither list: its procfs and sysfs leave out the masked
-	// files and keep most of /proc/sys read-only.
-	spec.Linux.MaskedPaths = guestMaskedFilePaths()
-	spec.Linux.ReadonlyPaths = guestReadonlyPaths()
+	// files and keep most of /proc/sys read-only. An unmasked container gets
+	// neither, as containerd gives a Kubernetes procMount: Unmasked container.
+	if !o.UnmaskedProc {
+		spec.Linux.MaskedPaths = guestMaskedFilePaths()
+		spec.Linux.ReadonlyPaths = guestReadonlyPaths()
+	}
 	// The container's own declared limits survive the merge; StartRootfsContainer
 	// sets CgroupsPath.
 	spec.Linux.Resources = mergeKataResources(spec.Linux.Resources)

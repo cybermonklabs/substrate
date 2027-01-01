@@ -322,6 +322,7 @@ func do(ctx context.Context) error {
 		MemoryReservedBytes:  memoryReservedBytes,
 		ActorOverhead:        actorOverhead,
 		RuntimeAttributes:    runtimeAttributes,
+		Capabilities:         []string{resources.UnmaskedProcCapability},
 		SandboxClass:         string(atev1.SandboxClassMicroVM),
 		RuntimesFile:         nodepath.WorkerSandboxRuntimesPath(*podUID),
 	}

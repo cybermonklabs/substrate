@@ -704,3 +704,10 @@ func ValidateHostPort(fldPath *field.Path, value string) field.ErrorList {
 // whose SandboxConfig version lists it, for a guest that can create the
 // namespace.
 const UserNamespacesCapability = "user-namespaces-v1"
+
+// UnmaskedProcCapability is the worker capability token for a container's
+// `security_context.proc_mount: PROC_MOUNT_TYPE_UNMASKED`. The scheduler
+// places such an actor only on workers that declare it, so a worker that
+// predates the field, and would mask /proc, never starts or restores the
+// actor.
+const UnmaskedProcCapability = "unmasked-proc-v1"
