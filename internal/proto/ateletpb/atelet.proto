@@ -902,6 +902,15 @@ message Container {
   //
   // +k8s:optional
   ResourceRequirements resources = 9;
+
+  // devices are the sandbox kernel's device nodes to create in the container,
+  // from the ActorTemplate.
+  //
+  // +k8s:optional
+  // +k8s:maxItems=16 # matches the template's devices bound
+  // +k8s:listType=set
+  // +k8s:customValidation # one of resources.AllowedDevicePaths
+  repeated string devices = 10;
 }
 
 // SecurityContext holds security settings for a container's process.

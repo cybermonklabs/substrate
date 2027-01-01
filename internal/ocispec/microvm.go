@@ -62,6 +62,8 @@ type MicroVMOptions struct {
 // paths that exists in the guest, fills in kata's default resources, and lifts
 // the guest's privileged-port limit. It must run on an unshaped spec, and
 // errors on a bind it cannot place in the guest.
+//
+// It allows each of the spec's devices in the device cgroup.
 func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 	for i := range spec.Mounts {
 		m := &spec.Mounts[i]
@@ -109,6 +111,11 @@ func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 	// The container's own declared limits survive the merge; StartRootfsContainer
 	// sets CgroupsPath.
 	spec.Linux.Resources = mergeKataResources(spec.Linux.Resources)
+	for _, d := range spec.Linux.Devices {
+		spec.Linux.Resources.Devices = append(spec.Linux.Resources.Devices, specs.LinuxDeviceCgroup{
+			Allow: true, Type: d.Type, Major: &d.Major, Minor: &d.Minor, Access: "rwm",
+		})
+	}
 	return nil
 }
 

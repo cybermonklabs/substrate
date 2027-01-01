@@ -124,6 +124,13 @@ var (
 // atelet's poll interval floor.
 const minUsageSampleInterval = 50 * time.Second
 
+// workerCapabilities returns the capability tokens the worker declares.
+func workerCapabilities() []string {
+	return []string{
+		resources.ContainerDevicesCapability,
+	}
+}
+
 // workloadGracePeriod is the whole budget for draining the worker on shutdown.
 // It needs to stay significantly less than the K8s termination grace period
 // for the ateworker, so the escalation to SIGKILL happens here rather than as a
@@ -345,6 +352,7 @@ func do(ctx context.Context) error {
 		Actors:               *maxActors,
 		PodIPs:               workerPodIPs,
 		MemoryReservedBytes:  memoryReservedBytes,
+		Capabilities:         workerCapabilities(),
 		SandboxClass:         string(atev1.SandboxClassGvisor),
 		RuntimesFile:         nodepath.WorkerSandboxRuntimesPath(*podUID),
 	}

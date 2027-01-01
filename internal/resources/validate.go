@@ -71,13 +71,30 @@ func ToInternalError(errs field.ErrorList) error {
 }
 
 // validationMessage renders errs as error text, with the debug_redact fields of
-// proto bad values masked and nil entries dropped.
+// proto bad values masked and nil entries dropped. It returns the same text as
+// the aggregate's Error method, but joins the messages once, because that
+// method appends each one to a growing string.
 func validationMessage(errs field.ErrorList) string {
 	agg := redactBadValues(errs).ToAggregate()
 	if agg == nil {
 		return "validation failed"
 	}
-	return agg.Error()
+	list := agg.Errors()
+	if len(list) == 1 {
+		return list[0].Error()
+	}
+	seen := sets.New[string]()
+	msgs := make([]string, 0, len(list))
+	for _, err := range list {
+		if msg := err.Error(); !seen.Has(msg) {
+			seen.Insert(msg)
+			msgs = append(msgs, msg)
+		}
+	}
+	if len(msgs) == 1 {
+		return msgs[0]
+	}
+	return "[" + strings.Join(msgs, ", ") + "]"
 }
 
 // redactBadValues masks the debug_redact fields of any proto message an error
@@ -510,6 +527,46 @@ func ValidateDropCapabilities(fldPath *field.Path, caps []string) field.ErrorLis
 	}
 	return errs
 }
+
+// Device is a character device's Linux device numbers.
+type Device struct{ Major, Minor int64 }
+
+// allowedDevices maps the sandbox character device paths a container may ask
+// for to their numbers. The microVM guest kernel and gVisor Sentry use the
+// same numbers.
+var allowedDevices = map[string]Device{
+	"/dev/fuse":    {10, 229},
+	"/dev/net/tun": {10, 200},
+}
+
+// AllowedDevice returns the numbers of the sandbox device at path, and whether
+// a container may ask for it.
+func AllowedDevice(path string) (Device, bool) {
+	d, ok := allowedDevices[path]
+	return d, ok
+}
+
+// AllowedDevicePaths returns the device paths a container may ask for, sorted.
+func AllowedDevicePaths() []string {
+	return slices.Sorted(maps.Keys(allowedDevices))
+}
+
+// ValidateDevices accepts only AllowedDevicePaths.
+func ValidateDevices(fldPath *field.Path, devices []string) field.ErrorList {
+	var errs field.ErrorList
+	for i, d := range devices {
+		if _, ok := allowedDevices[d]; !ok {
+			errs = append(errs, field.NotSupported(fldPath.Index(i), d, AllowedDevicePaths()))
+		}
+	}
+	return errs
+}
+
+// ContainerDevicesCapability is the worker capability token for a container's
+// `devices`. The scheduler places an actor that asks for devices only on
+// workers that declare it, so a worker that predates the field, and would
+// ignore it, never starts or restores the actor.
+const ContainerDevicesCapability = "container-devices-v1"
 
 // validateCapabilityName rejects names too long or spelled with "CAP_".
 func validateCapabilityName(p *field.Path, c string) *field.Error {

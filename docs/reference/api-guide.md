@@ -344,6 +344,7 @@ Each entry in `containers` describes one process to run in the actor's sandbox.
 | `volumeMounts` | `[]VolumeMount` | Optional. Mounts a `volumes` entry (e.g. `durableDir`) into this container. |
 | `securityContext` | `SecurityContext` | Optional. Security settings for the container process — see [Container User](#container-user-securitycontextrunasuser) and [Container Capabilities](#container-capabilities-securitycontextcapabilities). |
 | `resources` | `ResourceRequirements` | Optional. Compute limits for this container (`limits.cpuMillicores` and `limits.memoryBytes`), enforced inside the actor's sandbox. See [Per-container limits](#per-container-limits). |
+| `devices` | `[]string` | **Preview** (`ContainerDevices` gate). Optional. `/dev/fuse` and `/dev/net/tun` — see [Container Devices](#container-devices-devices). |
 
 `command` and `args` resolve against the container image's `ENTRYPOINT`/`CMD` the same way [Kubernetes Pod `command`/`args`](https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/) resolve against `ENTRYPOINT`/`CMD`. If the resolved argv is empty — the image sets neither `ENTRYPOINT` nor `CMD`, and the container sets neither `command` nor `args` — `Run`/`Restore` fails.
 
@@ -423,6 +424,17 @@ Per-container limits are microVM only today. gVisor applies cgroup limits at the
 These limits subdivide the sandbox that [`resources`](#sandbox-right-sizing-resources) already sized; a container that declares none is bounded by the guest as a whole, not by a copy of the actor's total. A microVM guest's memory is `resources.limits.memoryBytes`, and its vCPU count is `resources.limits.cpuMillicores` rounded up to whole cores. A container limit above either ceiling can never bind, so the actor fails to start with an error naming both the limit and the ceiling.
 
 Each limit is validated on its own at apply, but the sum across the actor's containers is only checked when the actor first runs, against the real guest size. A template whose limits do not fit is accepted by the API server and fails on its first actor.
+
+### Container Devices (`devices`)
+
+> [!IMPORTANT]
+> `devices` is a **preview** feature. Enable the `ContainerDevices` gate on
+> `ate-api-server` and send the preview header. See
+> [Preview Gates](preview-gates.md).
+
+`devices` lists devices of the actor's sandbox kernel to create in the container, each mode `0666`: `/dev/fuse` for FUSE file systems such as `fuse-overlayfs`, and `/dev/net/tun` for user-mode networking such as `slirp4netns`. They are devices of the guest kernel on microVM and of the Sentry on gVisor, not of the node. On gVisor both already exist in every container. Opening `/dev/net/tun` to create an interface still needs `NET_ADMIN` over a network namespace, which a container has only in one it created inside its own user namespace.
+
+The scheduler places an actor with a container that sets `devices` only on workers that declare support for the field (worker capability `container-devices-v1`). Every worker of a version with the field declares it.
 
 ### Container Wakeup Probe (`wakeupProbe`)
 
@@ -773,7 +785,8 @@ Registers a new logical actor in the system.
     *   `actor`: `Actor` — the actor to create. Its `metadata` carries the atespace and name (name must be a DNS-1123 label); the `actor_template` ref (atespace + name) selects the `ActorTemplate`.
     *   `actor.source_tag`: (Optional) `ObjectRef` of a `Tag` to seed the actor from. The tag must be taken under the same `ActorTemplate`, must not be marked for deletion, and must be either in the actor's own atespace or `PUBLISHED`. Nothing is copied: the new actor's `status.snapshots` points at the tag's snapshot, under the tag's prefix, until its own first suspend.
     *   `actor.worker_selector`: (Optional) Per-actor `WorkerSelector` merged with the template's `worker_selector` at resume time (actor keys override template keys).
-*   **Response:** the initialized `Actor`.
+    *   `options.request_id`: (Optional) A lowercase UUID the client picks for this create. If an actor with the same atespace and name exists and was created with this `request_id`, `CreateActor` returns that actor as it is now, so a retry after a lost response succeeds. Otherwise the create runs as usual. The ID is kept with the actor, so once the actor is deleted, a retry creates a new one.
+*   **Response:** the initialized `Actor`, or the existing one for a create that matches its `options.request_id`.
 
 #### `UpdateActor`
 Replaces the mutable fields of an existing actor with the ones in the request (`kubectl ate update actor`).

@@ -60,6 +60,14 @@ Retires actor directories and superseded local snapshots into per-mount `.trash`
 - Version: introduced in v1.2 (off by default).
 - Docs: [Observability](../guides/observability.md)
 
+### `ContainerDevices`
+
+Lets an `ActorTemplate` container ask for the `/dev/fuse` and `/dev/net/tun` devices of its actor's sandbox kernel (`devices`).
+
+- Enable: `--preview=ContainerDevices` on the server and client opt-in (`kubectl ate --preview` or `Ate-Preview-Allowed: true`).
+- Version: introduced in v1.2 (off by default).
+- Docs: [Container Devices](api-guide.md#container-devices-devices)
+
 ### `EgressClientCertificates`
 
 Enables HTTPS upstream client certificates and certificate-bound actor JWTs (`tls_effects`, `MintActorCertificate`, and `client_certificate_sha256` on `MintActorJwt`).

@@ -315,6 +315,20 @@ func stat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, resp)
 }
 
+// open opens path for reading and writing and closes it, without reading:
+// a device such as /dev/fuse would block a read.
+func open(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Query().Get("path")
+	resp := map[string]string{"path": path}
+	if f, err := os.OpenFile(path, os.O_RDWR, 0); err != nil {
+		resp["error"] = err.Error()
+	} else {
+		f.Close()
+		resp["ok"] = "true"
+	}
+	writeJSON(w, resp)
+}
+
 // writefile writes a file at path inside the actor. The body is the content
 // query parameter when the request carries one, so a test can give each actor
 // content of its own and tell whose file a later read returned; without it the
@@ -822,6 +836,7 @@ func main() {
 	mux.HandleFunc("/writefile", writefile)
 	mux.HandleFunc("/lookup", lookup)
 	mux.HandleFunc("/stat", stat)
+	mux.HandleFunc("/open", open)
 	mux.HandleFunc("/resources", resources)
 	mux.HandleFunc("/capabilities", capabilities)
 	mux.HandleFunc("/filesystem", filesystem)

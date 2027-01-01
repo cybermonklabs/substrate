@@ -2321,6 +2321,7 @@ func (s *Atelet) prepareOCIBundles(
 				Resources:    toAteworkerResources(ctr.GetResources()),
 				User:         user,
 				Cwd:          cwd,
+				Devices:      ctr.GetDevices(),
 			}
 			return nil
 		})
