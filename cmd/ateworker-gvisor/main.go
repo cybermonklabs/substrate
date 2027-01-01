@@ -128,6 +128,7 @@ const minUsageSampleInterval = 50 * time.Second
 func workerCapabilities() []string {
 	return []string{
 		resources.UserNamespacesCapability,
+		resources.UnmaskedProcCapability,
 	}
 }
 

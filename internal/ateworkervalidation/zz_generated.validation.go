@@ -925,6 +925,35 @@ func Validate_ContainerSpec(
 
 	// field ateworkerpb.ContainerSpec.User has no validation
 	// field ateworkerpb.ContainerSpec.Cwd has no validation
+
+	{ // field ateworkerpb.ContainerSpec.UnmaskedProc
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *bool,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *ateworkerpb.ContainerSpec) *bool {
+				return &oldObj.UnmaskedProc
+			})
+		errs = append(errs, fn(fldPath.Child("unmasked_proc"), &obj.UnmaskedProc, oldVal, oldObj != nil)...)
+	}
+
 	return errs
 }
 

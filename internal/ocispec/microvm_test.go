@@ -15,6 +15,7 @@
 package ocispec
 
 import (
+	"fmt"
 	"reflect"
 	"regexp"
 	"slices"
@@ -232,41 +233,65 @@ func TestShapeMicroVM_AllowsPingWithoutNetRaw(t *testing.T) {
 	}
 }
 
+// An unmasked container gets none of the masks, as containerd gives a
+// Kubernetes procMount: Unmasked container.
 func TestShapeMicroVM_MasksProcAndSys(t *testing.T) {
-	spec := Build(parityOptions)
-	if err := ShapeMicroVM(spec, MicroVMOptions{ActorDirs: parityActorDirs, ContainerName: "app"}); err != nil {
-		t.Fatalf("ShapeMicroVM() = %v", err)
-	}
 	roTmpfs := []string{"ro", "nr_blocks=1", "nr_inodes=1"}
-	for _, tc := range []struct {
-		path     string
-		readonly bool
-		masked   bool
-		mount    *specs.Mount
-	}{
-		{path: "/proc/sys", readonly: true},
-		{path: "/proc/kcore", masked: true},
-		{path: "/sys/firmware", mount: &specs.Mount{Destination: "/sys/firmware", Type: "tmpfs", Source: "tmpfs", Options: roTmpfs}},
-		// Not in the guest kernel, so masking them would fail container start.
-		{path: "/proc/asound"},
-		{path: "/proc/scsi"},
-		{path: "/sys/devices/virtual/powercap"},
-	} {
-		t.Run(tc.path, func(t *testing.T) {
-			if got := slices.Contains(spec.Linux.ReadonlyPaths, tc.path); got != tc.readonly {
-				t.Errorf("in ReadonlyPaths = %v, want %v", got, tc.readonly)
+	for _, unmasked := range []bool{false, true} {
+		spec := Build(parityOptions)
+		if err := ShapeMicroVM(spec, MicroVMOptions{ActorDirs: parityActorDirs, ContainerName: "app", UnmaskedProc: unmasked, UserNamespace: unmasked}); err != nil {
+			t.Fatalf("ShapeMicroVM() = %v", err)
+		}
+		if unmasked {
+			if len(spec.Linux.MaskedPaths) != 0 || len(spec.Linux.ReadonlyPaths) != 0 {
+				t.Errorf("unmasked: MaskedPaths %v, ReadonlyPaths %v; want both empty", spec.Linux.MaskedPaths, spec.Linux.ReadonlyPaths)
 			}
-			if got := slices.Contains(spec.Linux.MaskedPaths, tc.path); got != tc.masked {
-				t.Errorf("in MaskedPaths = %v, want %v", got, tc.masked)
+			if i := slices.IndexFunc(spec.Mounts, func(m specs.Mount) bool { return slices.Equal(m.Options, roTmpfs) }); i >= 0 {
+				t.Errorf("unmasked: mask mount %+v, want none", spec.Mounts[i])
 			}
-			var got *specs.Mount
-			if i := slices.IndexFunc(spec.Mounts, func(m specs.Mount) bool { return m.Destination == tc.path }); i >= 0 {
-				got = &spec.Mounts[i]
+		}
+		for _, tc := range []struct {
+			path     string
+			readonly bool
+			masked   bool
+			mount    *specs.Mount
+		}{
+			{path: "/proc/sys", readonly: true},
+			{path: "/proc/kcore", masked: true},
+			{path: "/sys/firmware", mount: &specs.Mount{Destination: "/sys/firmware", Type: "tmpfs", Source: "tmpfs", Options: roTmpfs}},
+			// Not in the guest kernel, so masking them would fail container start.
+			{path: "/proc/asound"},
+			{path: "/proc/scsi"},
+			{path: "/sys/devices/virtual/powercap"},
+		} {
+			if unmasked {
+				tc.readonly, tc.masked, tc.mount = false, false, nil
 			}
-			if !reflect.DeepEqual(got, tc.mount) {
-				t.Errorf("mount = %+v, want %+v", got, tc.mount)
-			}
-		})
+			t.Run(fmt.Sprintf("unmasked=%v%s", unmasked, tc.path), func(t *testing.T) {
+				if got := slices.Contains(spec.Linux.ReadonlyPaths, tc.path); got != tc.readonly {
+					t.Errorf("in ReadonlyPaths = %v, want %v", got, tc.readonly)
+				}
+				if got := slices.Contains(spec.Linux.MaskedPaths, tc.path); got != tc.masked {
+					t.Errorf("in MaskedPaths = %v, want %v", got, tc.masked)
+				}
+				var got *specs.Mount
+				if i := slices.IndexFunc(spec.Mounts, func(m specs.Mount) bool { return m.Destination == tc.path }); i >= 0 {
+					got = &spec.Mounts[i]
+				}
+				if !reflect.DeepEqual(got, tc.mount) {
+					t.Errorf("mount = %+v, want %+v", got, tc.mount)
+				}
+			})
+		}
+	}
+}
+
+// The worker refuses an unmasked /proc without a user namespace, as atelet and
+// ate-api-server do: container root would be the guest's root.
+func TestShapeMicroVM_UnmaskedProcNeedsUserNamespace(t *testing.T) {
+	spec := Build(parityOptions)
+	if err := ShapeMicroVM(spec, MicroVMOptions{ActorDirs: parityActorDirs, ContainerName: "app", UnmaskedProc: true}); err == nil {
+		t.Errorf("ShapeMicroVM(UnmaskedProc without UserNamespace) = nil, want an error; masked paths %v", spec.Linux.MaskedPaths)
 	}
 }
 
