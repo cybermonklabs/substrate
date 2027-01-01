@@ -2956,7 +2956,8 @@ func TestRevertActor_ValidationError(t *testing.T) {
 }
 
 // Reverting a new actor, which is SUSPENDED with no node-local snapshot,
-// fails with FAILED_PRECONDITION and leaves the actor unchanged.
+// without a uid guard fails with FAILED_PRECONDITION and leaves the actor
+// unchanged.
 func TestRevertActor_WrongState(t *testing.T) {
 	t.Parallel()
 	h := harness.New(t)

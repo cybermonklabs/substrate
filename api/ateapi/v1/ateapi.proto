@@ -53,7 +53,10 @@ service Control {
   // Revert an actor to SUSPENDED state at its durable snapshot.
   // Only crashed or running actors, or suspended actors with a node-local
   // snapshot, can be reverted. A suspended actor without a node-local snapshot
-  // is already at its durable snapshot, so there is nothing to revert.
+  // is already at its durable snapshot, so there is nothing to revert. If
+  // `options.uid` is set and every guard matches, such an actor is returned as
+  // it is, so a retry of a revert that finished succeeds. Without
+  // `options.uid`, the call fails with `FAILED_PRECONDITION`.
   rpc RevertActor(RevertActorRequest) returns (RevertActorResponse) {
     option (method).resource = "Actor";
   }

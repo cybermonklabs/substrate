@@ -115,7 +115,10 @@ type ControlClient interface {
 	// Revert an actor to SUSPENDED state at its durable snapshot.
 	// Only crashed or running actors, or suspended actors with a node-local
 	// snapshot, can be reverted. A suspended actor without a node-local snapshot
-	// is already at its durable snapshot, so there is nothing to revert.
+	// is already at its durable snapshot, so there is nothing to revert. If
+	// `options.uid` is set and every guard matches, such an actor is returned as
+	// it is, so a retry of a revert that finished succeeds. Without
+	// `options.uid`, the call fails with `FAILED_PRECONDITION`.
 	RevertActor(ctx context.Context, in *RevertActorRequest, opts ...grpc.CallOption) (*RevertActorResponse, error)
 	// Delete an actor. A running actor's workload is terminated, its volumes
 	// detached, and its worker released before the record is removed.
@@ -880,7 +883,10 @@ type ControlServer interface {
 	// Revert an actor to SUSPENDED state at its durable snapshot.
 	// Only crashed or running actors, or suspended actors with a node-local
 	// snapshot, can be reverted. A suspended actor without a node-local snapshot
-	// is already at its durable snapshot, so there is nothing to revert.
+	// is already at its durable snapshot, so there is nothing to revert. If
+	// `options.uid` is set and every guard matches, such an actor is returned as
+	// it is, so a retry of a revert that finished succeeds. Without
+	// `options.uid`, the call fails with `FAILED_PRECONDITION`.
 	RevertActor(context.Context, *RevertActorRequest) (*RevertActorResponse, error)
 	// Delete an actor. A running actor's workload is terminated, its volumes
 	// detached, and its worker released before the record is removed.

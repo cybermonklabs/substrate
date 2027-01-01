@@ -28,6 +28,7 @@ import (
 	"go.ate.dev/substrate/internal/resources"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 )
 
 // TestEnsureMarkedReverting_StateMatrix pins which states a revert is accepted
@@ -136,12 +137,17 @@ func TestRevertActor_ReturnsActorToItsSnapshot(t *testing.T) {
 		// and the actor is pinned to its node. Only meaningful with
 		// SUSPENDED, which the revert otherwise rejects.
 		paused bool
+		// uidGuard sends the actor's own uid, which must not turn a revert
+		// that still has work to do into a no-op.
+		uidGuard bool
 	}{
 		{name: "RUNNING", seedState: ateapi.ActorState_ACTOR_STATE_RUNNING},
 		{name: "paused", seedState: ateapi.ActorState_ACTOR_STATE_SUSPENDED, paused: true},
+		{name: "paused, uid guard", seedState: ateapi.ActorState_ACTOR_STATE_SUSPENDED, paused: true, uidGuard: true},
 		{name: "CRASHED", seedState: ateapi.ActorState_ACTOR_STATE_CRASHED},
 		// A revert that died partway is retried, not rejected.
 		{name: "REVERTING", seedState: ateapi.ActorState_ACTOR_STATE_REVERTING},
+		{name: "REVERTING, uid guard", seedState: ateapi.ActorState_ACTOR_STATE_REVERTING, uidGuard: true},
 	} {
 		seedState := tc.seedState
 		t.Run(tc.name, func(t *testing.T) {
@@ -180,7 +186,11 @@ func TestRevertActor_ReturnsActorToItsSnapshot(t *testing.T) {
 				}
 			})
 
-			reverted, err := w.RevertActor(ctx, actorRef, store.Precondition{})
+			var precondition store.Precondition
+			if tc.uidGuard {
+				precondition.UID = actor.GetMetadata().GetUid()
+			}
+			reverted, err := w.RevertActor(ctx, actorRef, precondition)
 			if err != nil {
 				t.Fatalf("RevertActor: %v", err)
 			}
@@ -414,41 +424,77 @@ func TestRevertActor_PausedSnapshotAlreadyUploaded(t *testing.T) {
 	}
 }
 
-// TestRevertActor_RejectsSuspended covers both ways an actor can already be
-// SUSPENDED when a revert arrives: it never ran, or a previous revert already
-// finished. Both are FailedPrecondition — revert is not a no-op success on its
-// own destination, for the same reason a second DeleteActor is NotFound.
-func TestRevertActor_RejectsSuspended(t *testing.T) {
-	t.Run("actor was already suspended", func(t *testing.T) {
-		ctx := context.Background()
-		st, cleanup := storetest.SetupTestStore(t)
-		defer cleanup()
-		w := newTestActorWorkflow(t, st, "ns", "tmpl1")
+// TestRevertActor_AlreadySuspended covers a revert of an actor that is already
+// SUSPENDED with no node-local snapshot, because it never ran or a previous
+// revert finished. Without a uid guard the revert fails with
+// FailedPrecondition. A matching uid guard returns the actor as it is, so a
+// retry after a lost response succeeds.
+func TestRevertActor_AlreadySuspended(t *testing.T) {
+	const foreignUID = "1a7e4c83-6d20-4f95-b3c8-9e0a2f6d4b17"
+	for _, tc := range []struct {
+		name string
+		// reverted reverts the actor from CRASHED before the call under test.
+		reverted bool
+		// uid is the guard the call sends. ownUID sends the actor's own uid.
+		uid    string
+		ownUID bool
+		// ownVersion sends the actor's own version, staleVersion the one
+		// before it.
+		ownVersion   bool
+		staleVersion bool
+		wantCode     codes.Code
+	}{
+		{name: "never ran", wantCode: codes.FailedPrecondition},
+		{name: "never ran, own uid", ownUID: true, wantCode: codes.OK},
+		{name: "already reverted", reverted: true, wantCode: codes.FailedPrecondition},
+		{name: "already reverted, own version", reverted: true, ownVersion: true, wantCode: codes.FailedPrecondition},
+		{name: "already reverted, own uid", reverted: true, ownUID: true, wantCode: codes.OK},
+		{name: "already reverted, own uid, stale version", reverted: true, ownUID: true, staleVersion: true, wantCode: codes.Aborted},
+		{name: "already reverted, foreign uid", reverted: true, uid: foreignUID, wantCode: codes.Aborted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, cleanup := storetest.SetupTestStore(t)
+			defer cleanup()
+			w := newTestActorWorkflow(t, st, "ns", "tmpl1")
 
-		actorRef := resources.ActorRef{Atespace: "team-a", Name: "id1"}
-		seedWorkflowActor(t, ctx, st, actorRef, "ns", "tmpl1", ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+			actorRef := resources.ActorRef{Atespace: "team-a", Name: "id1"}
+			seedState := ateapi.ActorState_ACTOR_STATE_SUSPENDED
+			if tc.reverted {
+				seedState = ateapi.ActorState_ACTOR_STATE_CRASHED
+			}
+			seedWorkflowActor(t, ctx, st, actorRef, "ns", "tmpl1", seedState)
+			if tc.reverted {
+				if _, err := w.RevertActor(ctx, actorRef, store.Precondition{}); err != nil {
+					t.Fatalf("first RevertActor: %v", err)
+				}
+			}
+			found := mustReadActor(t, ctx, st, actorRef)
+			precondition := store.Precondition{UID: tc.uid}
+			if tc.ownUID {
+				precondition.UID = found.GetMetadata().GetUid()
+			}
+			if tc.ownVersion {
+				precondition.Version = found.GetMetadata().GetVersion()
+			}
+			if tc.staleVersion {
+				precondition.Version = found.GetMetadata().GetVersion() - 1
+			}
 
-		if _, err := w.RevertActor(ctx, actorRef, store.Precondition{}); apierror.Code(err) != codes.FailedPrecondition {
-			t.Fatalf("RevertActor = %v, want FailedPrecondition", err)
-		}
-	})
-
-	t.Run("second revert of an already-reverted actor", func(t *testing.T) {
-		ctx := context.Background()
-		st, cleanup := storetest.SetupTestStore(t)
-		defer cleanup()
-		w := newTestActorWorkflow(t, st, "ns", "tmpl1")
-
-		actorRef := resources.ActorRef{Atespace: "team-a", Name: "id1"}
-		seedWorkflowActor(t, ctx, st, actorRef, "ns", "tmpl1", ateapi.ActorState_ACTOR_STATE_CRASHED)
-
-		if _, err := w.RevertActor(ctx, actorRef, store.Precondition{}); err != nil {
-			t.Fatalf("first RevertActor: %v", err)
-		}
-		if _, err := w.RevertActor(ctx, actorRef, store.Precondition{}); apierror.Code(err) != codes.FailedPrecondition {
-			t.Fatalf("second RevertActor = %v, want FailedPrecondition", err)
-		}
-	})
+			got, err := w.RevertActor(ctx, actorRef, precondition)
+			if code := apierror.Code(err); code != tc.wantCode {
+				t.Fatalf("RevertActor = %v, want %v", err, tc.wantCode)
+			}
+			if diff := cmp.Diff(found, mustReadActor(t, ctx, st, actorRef), protocmp.Transform()); diff != "" {
+				t.Errorf("RevertActor changed the actor (-found +stored):\n%s", diff)
+			}
+			if err == nil {
+				if diff := cmp.Diff(found, got, protocmp.Transform()); diff != "" {
+					t.Errorf("RevertActor returned another actor (-found +returned):\n%s", diff)
+				}
+			}
+		})
+	}
 }
 
 // TestRevertActor_MissingTemplate covers the wreck revert most needs to

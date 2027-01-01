@@ -1496,7 +1496,8 @@ func revertActor(ctx context.Context, t *testing.T, clients *e2e.Clients, nsObj 
 		t.Fatalf("snapshot URI after revert from paused = %q, want %q or the pause's %q", kept, snapshotURI, pausedURI)
 	}
 
-	// SUSPENDED is rejected with FailedPrecondition rather than no-oping.
+	// Without a uid guard, SUSPENDED is rejected with FailedPrecondition
+	// rather than no-oping.
 	if _, err := clients.SubstrateAPI.RevertActor(ctx, &ateapi.RevertActorRequest{Actor: actorRef}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("RevertActor from SUSPENDED: got %v, want FailedPrecondition", err)
 	}

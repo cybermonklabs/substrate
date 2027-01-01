@@ -54,6 +54,12 @@ func isRevertable(actor *ateapi.Actor) bool {
 // resume to restore from. It is the recovery verb: it accepts a CRASHED actor,
 // and needs no live worker to succeed.
 //
+// A SUSPENDED actor without a node-local snapshot is already at its durable
+// snapshot. It is returned as it is when precondition carries a uid and
+// matches it, so a retry of a revert that finished succeeds. Without a uid, a
+// retry looks the same as a revert of a new actor under the same name, so the
+// call fails with FAILED_PRECONDITION.
+//
 // Idempotent: each step keys on a persisted field rather than on the state the
 // actor was reverted from, so a re-entered workflow fast-forwards to wherever
 // the previous attempt stopped.
@@ -84,6 +90,10 @@ func (w *ActorWorkflow) RevertActor(ctx context.Context, actorRef resources.Acto
 	actor, actorTemplate, err = w.loadActorForRevert(leaseCtx, actorRef, precondition)
 	if err != nil {
 		return nil, err
+	}
+	// loadActorForRevert checked precondition, so a uid here names this actor.
+	if precondition.UID != "" && actor.GetStatus().GetState() == ateapi.ActorState_ACTOR_STATE_SUSPENDED && !latestSnapshotIsLocal(actor.GetStatus()) {
+		return actor, nil
 	}
 
 	var marked *ateapi.Actor
