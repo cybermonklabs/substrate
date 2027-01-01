@@ -696,3 +696,11 @@ func ValidateHostPort(fldPath *field.Path, value string) field.ErrorList {
 	}
 	return errs
 }
+
+// UserNamespacesCapability is the worker capability token for a template's
+// `host_users: false`. The scheduler places such an actor only on workers that
+// declare it, so a worker that predates the field, and would ignore it, never
+// starts or restores the actor. A microVM worker reports it on each runtime
+// whose SandboxConfig version lists it, for a guest that can create the
+// namespace.
+const UserNamespacesCapability = "user-namespaces-v1"

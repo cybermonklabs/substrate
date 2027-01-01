@@ -655,6 +655,40 @@ func TestSchedule_RequiredCapabilities(t *testing.T) {
 			wantPod: "w-capable-other-rt",
 		},
 		{
+			name: "memory restore counts the capabilities of the runtime that restores it",
+			fleet: fleet{
+				worker("w-restorable-capable", "gvisor", "node-a", nil, withRuntimes(amd64B, amd64A), withRuntimeCapabilities(1, "erofs-v1", "block-v2")),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				SnapshotRuntime:      hardware.NewRequirement(amd64A),
+				RequiredCapabilities: reqCaps,
+			},
+			wantPod: "w-restorable-capable",
+		},
+		{
+			name: "memory restore ignores the capabilities of the default runtime",
+			fleet: fleet{
+				worker("w-default-capable", "gvisor", "node-a", nil, withRuntimes(amd64B, amd64A), withRuntimeCapabilities(0, "erofs-v1", "block-v2")),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				SnapshotRuntime:      hardware.NewRequirement(amd64A),
+				RequiredCapabilities: reqCaps,
+			},
+		},
+		{
+			name: "cold boot counts only the capabilities of the default runtime",
+			fleet: fleet{
+				worker("w-restorable-capable", "gvisor", "node-a", nil, withRuntimes(amd64B, amd64A), withRuntimeCapabilities(1, "erofs-v1", "block-v2")),
+				worker("w-default-capable", "gvisor", "node-b", nil, withRuntimes(amd64B, amd64A), withRuntimeCapabilities(0, "erofs-v1", "block-v2")),
+			},
+			constraints: Constraints{
+				RequiredCapabilities: reqCaps,
+			},
+			wantPod: "w-default-capable",
+		},
+		{
 			name: "returns ErrNoCapacity when non-draining worker lacks required capabilities",
 			fleet: fleet{
 				worker("w-old", "gvisor", "node-a", nil, withRuntimes(amd64A), withCapabilities("erofs-v1")),
@@ -1034,6 +1068,19 @@ func withCapabilities(caps ...string) func(*ateapi.Worker) {
 		w.Status.SandboxClasses[0].DeclaredCapabilities = &ateapi.WorkerCapabilities{
 			Supported: caps,
 		}
+	}
+}
+
+// withRuntimeCapabilities gives the worker's runtime i caps: 0 is the
+// default, then the restorable runtimes in order.
+func withRuntimeCapabilities(i int, caps ...string) func(*ateapi.Worker) {
+	return func(w *ateapi.Worker) {
+		c := w.Status.SandboxClasses[0]
+		rt := c.GetDefaultRuntime()
+		if i > 0 {
+			rt = c.GetRestorableRuntimes()[i-1]
+		}
+		rt.Capabilities = &ateapi.WorkerCapabilities{Supported: caps}
 	}
 }
 

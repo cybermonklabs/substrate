@@ -183,6 +183,12 @@ message WorkerSandboxRuntime {
   //
   // +k8s:optional
   RuntimeOverhead actor_overhead = 2;
+
+  // Capabilities an actor has under this runtime on top of the class's
+  // declared_capabilities, from the runtime's SandboxConfig version.
+  //
+  // +k8s:optional
+  WorkerCapabilities capabilities = 3;
 }
 
 // RuntimeOverhead is the memory an actor uses on its worker outside its own

@@ -39,18 +39,12 @@ func (r CapabilityRequirement) Empty() bool {
 	return len(r.required) == 0
 }
 
-// SatisfiedBy reports whether every required capability is present in
-// supported. Both sets are bounded by API validation (at most 64 entries), so
-// the scan allocates nothing.
-func (r CapabilityRequirement) SatisfiedBy(supported []string) bool {
-	if len(r.required) == 0 {
-		return true
-	}
-	if len(supported) < len(r.required) {
-		return false
-	}
+// SatisfiedBy reports whether every required capability is present in one of
+// the supported sets. The sets are bounded by API validation (at most 64
+// entries each), so the scan allocates nothing.
+func (r CapabilityRequirement) SatisfiedBy(supported ...[]string) bool {
 	for _, req := range r.required {
-		if !slices.Contains(supported, req) {
+		if !slices.ContainsFunc(supported, func(s []string) bool { return slices.Contains(s, req) }) {
 			return false
 		}
 	}
@@ -58,14 +52,15 @@ func (r CapabilityRequirement) SatisfiedBy(supported []string) bool {
 }
 
 // WorkerMatches reports whether status advertises every required capability on
-// its sandboxClass entry. An empty requirement matches every worker.
-func (r CapabilityRequirement) WorkerMatches(status *ateapi.WorkerStatus, sandboxClass string) bool {
+// its sandboxClass entry or on rt, the runtime of that entry the actor starts
+// or restores under. An empty requirement matches every worker.
+func (r CapabilityRequirement) WorkerMatches(status *ateapi.WorkerStatus, sandboxClass string, rt *ateapi.WorkerSandboxRuntime) bool {
 	if r.Empty() {
 		return true
 	}
 	for _, c := range status.GetSandboxClasses() {
 		if c.GetSandboxClass() == sandboxClass {
-			return r.SatisfiedBy(c.GetDeclaredCapabilities().GetSupported())
+			return r.SatisfiedBy(c.GetDeclaredCapabilities().GetSupported(), rt.GetCapabilities().GetSupported())
 		}
 	}
 	return false

@@ -17,6 +17,7 @@ package workerservice
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -588,6 +589,9 @@ func TestSetWorkerSandboxRuntimes_NormalizesCapabilities(t *testing.T) {
 		req := runtimesRequest(testEpoch)
 		cls := testClass("gvisor", testCompat("amd64"))
 		cls.DeclaredCapabilities = caps
+		if caps != nil {
+			cls.DefaultRuntime.Capabilities = &ateapi.WorkerCapabilities{Supported: slices.Clone(caps.GetSupported())}
+		}
 		req.SandboxClasses = []*ateapi.WorkerSandboxClass{cls}
 		got, err := s.SetWorkerSandboxRuntimes(authed, req)
 		if err != nil {
@@ -600,6 +604,7 @@ func TestSetWorkerSandboxRuntimes_NormalizesCapabilities(t *testing.T) {
 	first := report(&ateapi.WorkerCapabilities{Supported: []string{"cap-b-v1", "cap-a-v1"}})
 	wantCls := testClass("gvisor", testCompat("amd64"))
 	wantCls.DeclaredCapabilities = &ateapi.WorkerCapabilities{Supported: []string{"cap-a-v1", "cap-b-v1"}}
+	wantCls.DefaultRuntime.Capabilities = &ateapi.WorkerCapabilities{Supported: []string{"cap-a-v1", "cap-b-v1"}}
 	if diff := cmp.Diff([]*ateapi.WorkerSandboxClass{wantCls}, first.GetStatus().GetSandboxClasses(), protocmp.Transform()); diff != "" {
 		t.Fatalf("sandbox_classes mismatch (-want +got):\n%s", diff)
 	}
@@ -614,6 +619,9 @@ func TestSetWorkerSandboxRuntimes_NormalizesCapabilities(t *testing.T) {
 	cleared := report(&ateapi.WorkerCapabilities{})
 	if got := cleared.GetStatus().GetSandboxClasses()[0].GetDeclaredCapabilities(); got != nil {
 		t.Errorf("empty capabilities = %v, want nil", got)
+	}
+	if got := cleared.GetStatus().GetSandboxClasses()[0].GetDefaultRuntime().GetCapabilities(); got != nil {
+		t.Errorf("empty runtime capabilities = %v, want nil", got)
 	}
 
 	// Nil repeat after empty submessage is a no-op.

@@ -20,7 +20,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/third_party/kata/agentpb"
+	"google.golang.org/protobuf/testing/protocmp"
 )
 
 // The agent applies cgroup limits from the spec it is sent, so anything this
@@ -192,5 +195,25 @@ func TestSpecToAgentPB_ForwardsCwd(t *testing.T) {
 	got := SpecToAgentPB(&specs.Spec{Process: &specs.Process{Cwd: "/work"}})
 	if got.GetProcess().GetCwd() != "/work" {
 		t.Fatalf("Process.Cwd = %q, want /work", got.GetProcess().GetCwd())
+	}
+}
+
+// The agent creates the user namespace from the spec it is sent; dropped, the
+// container would run as the guest's root.
+func TestSpecToAgentPB_ForwardsUserNamespace(t *testing.T) {
+	// Arbitrary values, distinct per field, so a dropped or swapped field
+	// shows.
+	got := SpecToAgentPB(&specs.Spec{Linux: &specs.Linux{
+		Namespaces:  []specs.LinuxNamespace{{Type: specs.MountNamespace}, {Type: specs.UserNamespace}},
+		UIDMappings: []specs.LinuxIDMapping{{ContainerID: 1, HostID: 100000, Size: 65536}},
+		GIDMappings: []specs.LinuxIDMapping{{ContainerID: 2, HostID: 200000, Size: 1000}},
+	}})
+	want := &agentpb.Linux{
+		Namespaces:  []*agentpb.LinuxNamespace{{Type: "mount"}, {Type: "user"}},
+		UIDMappings: []*agentpb.LinuxIDMapping{{ContainerID: 1, HostID: 100000, Size: 65536}},
+		GIDMappings: []*agentpb.LinuxIDMapping{{ContainerID: 2, HostID: 200000, Size: 1000}},
+	}
+	if diff := cmp.Diff(want, got.GetLinux(), protocmp.Transform()); diff != "" {
+		t.Errorf("Linux mismatch (-want +got):\n%s", diff)
 	}
 }
