@@ -105,7 +105,7 @@ const (
 	GatePerTemplateSnapshotLocation Gate = "PerTemplateSnapshotLocation"
 
 	// GateUserNamespaces controls whether an ActorTemplate may run its
-	// containers in a user namespace.
+	// containers in a user namespace, and unmask /proc in one.
 	GateUserNamespaces Gate = "UserNamespaces"
 )
 
@@ -194,7 +194,7 @@ var realGates = map[Gate]GateInfo{
 	GateUserNamespaces: {
 		IntroducedIn: "v1.2",
 		ClientOptIn:  true,
-		Description:  "Lets an `ActorTemplate` run its containers in a user namespace (`host_users: false`), as Kubernetes `hostUsers` does.",
+		Description:  "Lets an `ActorTemplate` run its containers in a user namespace (`host_users: false`), and lets a container in one unmask `/proc` (`security_context.proc_mount`), as Kubernetes `hostUsers` and `procMount` do.",
 		Docs: []DocLink{
 			{Title: "User Namespaces", Path: "api-guide.md#user-namespaces-hostusers"},
 		},

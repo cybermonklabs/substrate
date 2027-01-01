@@ -679,6 +679,11 @@ func schedulingConstraints(actor *ateapi.Actor, tmpl *ateapi.ActorTemplate) sche
 	if tmpl.HostUsers != nil && !*tmpl.HostUsers {
 		requiredCaps = append(requiredCaps, resources.UserNamespacesCapability)
 	}
+	if slices.ContainsFunc(tmpl.GetContainers(), func(c *ateapi.Container) bool {
+		return c.GetSecurityContext().GetProcMount() == ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED
+	}) {
+		requiredCaps = append(requiredCaps, resources.UnmaskedProcCapability)
+	}
 	c := scheduling.Constraints{
 		SandboxClass:         snap.GetSandboxRuntime().GetSandboxClass(),
 		SnapshotRuntime:      hardware.NewRequirement(required),

@@ -110,7 +110,7 @@ Lets each `ActorTemplate` store actor snapshots under its own object-storage URI
 
 ### `UserNamespaces`
 
-Lets an `ActorTemplate` run its containers in a user namespace (`host_users: false`), as Kubernetes `hostUsers` does.
+Lets an `ActorTemplate` run its containers in a user namespace (`host_users: false`), and lets a container in one unmask `/proc` (`security_context.proc_mount`), as Kubernetes `hostUsers` and `procMount` do.
 
 - Enable: `--preview=UserNamespaces` on the server and client opt-in (`kubectl ate --preview` or `Ate-Preview-Allowed: true`).
 - Version: introduced in v1.2 (off by default).

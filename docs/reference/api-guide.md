@@ -343,7 +343,7 @@ Each entry in `containers` describes one process to run in the actor's sandbox.
 | `env` | `[]EnvVar` | Optional. Literal `value` entries. |
 | `wakeupProbe` | `WakeupProbe` | Optional. HTTP wakeup probe — see [Container Wakeup Probe](#container-wakeup-probe-wakeupprobe). |
 | `volumeMounts` | `[]VolumeMount` | Optional. Mounts a `volumes` entry (e.g. `durableDir`) into this container. |
-| `securityContext` | `SecurityContext` | Optional. Security settings for the container process — see [Container User](#container-user-securitycontextrunasuser) and [Container Capabilities](#container-capabilities-securitycontextcapabilities). |
+| `securityContext` | `SecurityContext` | Optional. Security settings for the container process — see [Container User](#container-user-securitycontextrunasuser), [Container Capabilities](#container-capabilities-securitycontextcapabilities) and [User Namespaces](#user-namespaces-hostusers) (`procMount`). |
 | `resources` | `ResourceRequirements` | Optional. Compute limits for this container (`limits.cpuMillicores` and `limits.memoryBytes`), enforced inside the actor's sandbox. See [Per-container limits](#per-container-limits). |
 
 `command` and `args` resolve against the container image's `ENTRYPOINT`/`CMD` the same way [Kubernetes Pod `command`/`args`](https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/) resolve against `ENTRYPOINT`/`CMD`. If the resolved argv is empty — the image sets neither `ENTRYPOINT` nor `CMD`, and the container sets neither `command` nor `args` — `Run`/`Restore` fails.
@@ -406,18 +406,26 @@ The sandbox — gVisor or microVM — remains the isolation boundary; capabiliti
 ### User Namespaces (`hostUsers`)
 
 > [!IMPORTANT]
-> `hostUsers` is a **preview** feature. Enable the `UserNamespaces` gate on
-> `ate-api-server` and send the preview header. See
+> `hostUsers` and `securityContext.procMount` are a **preview** feature. Enable
+> the `UserNamespaces` gate on `ate-api-server` and send the preview header. See
 > [Preview Gates](preview-gates.md).
 
-`hostUsers: false` on the template mirrors the Kubernetes field of the same name. It gives each container a `/sys/fs/cgroup` mount, which a container runtime nested in it, such as rootless Docker's, needs. On microVM the mount is read-only. On gVisor, runsc mounts the Sentry's own cgroup controllers there, and they stay writable.
+`hostUsers: false` on the template and `securityContext.procMount` on a container mirror the Kubernetes fields of the same names, so a container can run its own containers, for example rootless Docker or rootless BuildKit:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `hostUsers` | `bool` | Optional, default `true`. `false` gives each container a `/sys/fs/cgroup` mount and allows `procMount: PROC_MOUNT_TYPE_UNMASKED`. On microVM the mount is read-only. On gVisor, runsc mounts the Sentry's own cgroup controllers there, and they stay writable. |
+| `securityContext.procMount` | `ProcMountType` | Optional. `PROC_MOUNT_TYPE_DEFAULT` (unset) or `PROC_MOUNT_TYPE_UNMASKED`. `UNMASKED` masks no path of `/proc` and `/sys` and makes none read-only, so the container can mount a fresh `/proc` and `/sys` for its own containers. Rejected unless `hostUsers` is `false`: "`host_users` must be false to use `PROC_MOUNT_TYPE_UNMASKED`". |
 
 What `hostUsers: false` does depends on the sandbox class:
+- **microVM.** Each container gets a user namespace of its own in the guest. Each of these namespaces maps user and group IDs 0 to 4294836223 to the guest kernel's IDs from 65536 up, so root in a container has no capability over guest kernel settings such as `/proc/sys/kernel/core_pattern`. Because of this, `procMount: PROC_MOUNT_TYPE_UNMASKED` is safe on microVM. Files of the rootfs and volumes show the owners the host records: virtiofsd shifts their IDs by 65536. The mapping covers the subordinate ID ranges that images list in `/etc/subuid` and `/etc/subgid`, such as `100000:65536`. The pool's `SandboxConfig` must name a guest image whose kata-agent can create a container in a user namespace. The stock Kata 4.4.0 kata-agent cannot: it creates the PID namespace before the user namespace and fails with `EPERM`. List `user-namespaces-v1` in `capabilities` on the `SandboxConfig` version of such a guest.
+- **gVisor.** The Sentry is already the actor's own kernel, with no host settings to protect, and runsc ignores masked and read-only paths. The containers keep the Sentry's IDs, and user namespaces created inside the actor work.
 
-- **microVM.** Each container gets a user namespace of its own in the guest. Each of these namespaces maps user and group IDs 0 to 4294836223 to the guest kernel's IDs from 65536 up, so root in a container has no capability over guest kernel settings such as `/proc/sys/kernel/core_pattern`. Files of the rootfs and volumes show the owners the host records: virtiofsd shifts their IDs by 65536. The mapping covers the subordinate ID ranges that images list in `/etc/subuid` and `/etc/subgid`, such as `100000:65536`. The pool's `SandboxConfig` must name a guest image whose kata-agent can create a container in a user namespace. The stock Kata 4.4.0 kata-agent cannot: it creates the PID namespace before the user namespace and fails with `EPERM`. List `user-namespaces-v1` in `capabilities` on the `SandboxConfig` version of such a guest.
-- **gVisor.** The Sentry is already the actor's own kernel, with no host settings to protect. The containers keep the Sentry's IDs, and user namespaces created inside the actor work.
+Rootless Docker ran in both classes as user 1000 with `SETUID`, `SETGID` and `DAC_OVERRIDE` in `securityContext.capabilities.add` and an `/etc/subuid` range. On microVM, `newuidmap` and `newgidmap` must be built with shadow's capability support, which drops back to the caller's user before writing the map. Debian's build writes the map as root, and the guest kernel then requires `CAP_SYS_ADMIN`, which a container does not have. On gVisor, `dockerd` cannot turn on IP forwarding in its network namespace ([gvisor#1833](https://github.com/google/gvisor/issues/1833)), so start it under `rootlesskit` with `--bridge=none --iptables=false --ip-forward=false`, run its containers on host networking, and publish their ports through `rootlesskit`'s API.
 
 The scheduler places an actor with `hostUsers: false` only on workers that declare support for the field (worker capability `user-namespaces-v1`). Every gVisor worker of a version with the field declares it. A microVM worker declares it for each runtime whose `SandboxConfig` version lists it in `capabilities`. List it only for a guest image that can create the namespace. An actor with `hostUsers: false` starts only under a default runtime that has it, and a memory snapshot taken in a user namespace on microVM restores its memory only under a runtime that has it.
+
+An actor with a container that sets `procMount: PROC_MOUNT_TYPE_UNMASKED` also needs worker capability `unmasked-proc-v1`. Every worker of a version with the field declares it.
 
 ### Per-container limits
 

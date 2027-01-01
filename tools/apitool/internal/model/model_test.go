@@ -345,6 +345,7 @@ func TestBuild_Annotations(t *testing.T) {
 		"EgressRule.tcp":                                {Name: "EgressTCPHostnameRules"},
 		"HttpsRule.tls_effects":                         {Name: "EgressClientCertificates"},
 		"MintActorJwtRequest.client_certificate_sha256": {Name: "EgressClientCertificates"},
+		"SecurityContext.proc_mount":                    {Name: "UserNamespaces"},
 		"SnapshotConfig.storage_location":               {Name: "PerTemplateSnapshotLocation"},
 		"Volume.external":                               {Name: "ExternalVolumes"},
 	}
