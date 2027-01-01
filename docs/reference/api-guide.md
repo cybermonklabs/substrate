@@ -153,6 +153,7 @@ The `ActorTemplate` defines the code, environment, and state-management policies
 | `volumes` | `[]Volume` | Optional. Volumes the containers may mount, each a `durableDir`, an `image` read-only OCI image volume (`image.reference`, pinned by digest), an `external` CSI volume source (**Preview**, `ExternalVolumes` gate; see [CSI Volumes Guide](../guides/csi-volumes.md), including how non-root containers get write access), or a `systemInfo` volume (see [SystemInfo Volumes](#systeminfo-volumes)). A declared volume need not be mounted by any container. A `durableDir` is created `0777`, as Kubernetes creates an emptyDir, so a container running as any user can write it. A snapshot restores it with the mode it had, so the container's own chmod survives suspend and resume. |
 | `resources` | `*ResourceRequirements` | Required. Declares each actor's compute size via `limits`, which must set both `cpuMillicores` and `memoryBytes` — see [Sandbox Right-Sizing](#sandbox-right-sizing-resources). Immutable, like the rest of the template. |
 | `goldenEgressPolicy` | `EgressPolicyTemplate` | **Preview** (`GoldenEgressPolicy` gate). Optional egress policy for the golden actor during initialization. Requires at least one rule, using the same rule defaults and validation as `EgressPolicy`. See [Golden Egress Policy](#golden-egress-policy-goldenegresspolicy). |
+| `hostUsers` | `bool` | **Preview** (`UserNamespaces` gate). Optional, default `true`. `false` runs the containers in a user namespace, like the Kubernetes Pod field. See [User Namespaces](#user-namespaces-hostusers). |
 
 The sandbox runtime and its binaries (e.g. the gVisor `runsc` binary, or a microVM kernel/firmware/config) are configured on the [`WorkerPool`](#1-workerpool-the-physical-capacity) via its `sandboxClasses` and the cluster-scoped [`SandboxConfig`](#3-sandboxconfig-the-sandbox-itself) it resolves, rather than on the `ActorTemplate`. An `ActorTemplate` selects its `WorkerPool`s via `workerSelector` (AND'd with the actor's `worker_selector`). When an actor runs on a worker, the runtime it runs under is stamped onto the actor's assignment and snapshots (`sandboxRuntime`: the sandbox class and the runtime's compatibility version) so subsequent resumes prefer runtime-compatible workers.
 
@@ -342,8 +343,9 @@ Each entry in `containers` describes one process to run in the actor's sandbox.
 | `env` | `[]EnvVar` | Optional. Literal `value` entries. |
 | `wakeupProbe` | `WakeupProbe` | Optional. HTTP wakeup probe — see [Container Wakeup Probe](#container-wakeup-probe-wakeupprobe). |
 | `volumeMounts` | `[]VolumeMount` | Optional. Mounts a `volumes` entry (e.g. `durableDir`) into this container. |
-| `securityContext` | `SecurityContext` | Optional. Security settings for the container process — see [Container User](#container-user-securitycontextrunasuser) and [Container Capabilities](#container-capabilities-securitycontextcapabilities). |
+| `securityContext` | `SecurityContext` | Optional. Security settings for the container process — see [Container User](#container-user-securitycontextrunasuser), [Container Capabilities](#container-capabilities-securitycontextcapabilities) and [User Namespaces](#user-namespaces-hostusers) (`procMount`). |
 | `resources` | `ResourceRequirements` | Optional. Compute limits for this container (`limits.cpuMillicores` and `limits.memoryBytes`), enforced inside the actor's sandbox. See [Per-container limits](#per-container-limits). |
+| `devices` | `[]string` | **Preview** (`ContainerDevices` gate). Optional. `/dev/fuse` and `/dev/net/tun` — see [Container Devices](#container-devices-devices). |
 
 `command` and `args` resolve against the container image's `ENTRYPOINT`/`CMD` the same way [Kubernetes Pod `command`/`args`](https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/) resolve against `ENTRYPOINT`/`CMD`. If the resolved argv is empty — the image sets neither `ENTRYPOINT` nor `CMD`, and the container sets neither `command` nor `args` — `Run`/`Restore` fails.
 
@@ -402,6 +404,30 @@ A container running as root has that set as its effective capabilities. A contai
 
 The sandbox — gVisor or microVM — remains the isolation boundary; capabilities constrain the workload *inside* it.
 
+### User Namespaces (`hostUsers`)
+
+> [!IMPORTANT]
+> `hostUsers` and `securityContext.procMount` are a **preview** feature. Enable
+> the `UserNamespaces` gate on `ate-api-server` and send the preview header. See
+> [Preview Gates](preview-gates.md).
+
+`hostUsers: false` on the template and `securityContext.procMount` on a container mirror the Kubernetes fields of the same names, so a container can run its own containers, for example rootless Docker or rootless BuildKit:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `hostUsers` | `bool` | Optional, default `true`. `false` gives each container a `/sys/fs/cgroup` mount and allows `procMount: PROC_MOUNT_TYPE_UNMASKED`. On microVM the mount is read-only. On gVisor, runsc mounts the Sentry's own cgroup controllers there, and they stay writable. |
+| `securityContext.procMount` | `ProcMountType` | Optional. `PROC_MOUNT_TYPE_DEFAULT` (unset) or `PROC_MOUNT_TYPE_UNMASKED`. `UNMASKED` masks no path of `/proc` and `/sys` and makes none read-only, so the container can mount a fresh `/proc` and `/sys` for its own containers. Rejected unless `hostUsers` is `false`: "`host_users` must be false to use `PROC_MOUNT_TYPE_UNMASKED`". |
+
+What `hostUsers: false` does depends on the sandbox class:
+- **microVM.** Each container gets a user namespace of its own in the guest. Each of these namespaces maps user and group IDs 0 to 4294836223 to the guest kernel's IDs from 65536 up, so root in a container has no capability over guest kernel settings such as `/proc/sys/kernel/core_pattern`. Because of this, `procMount: PROC_MOUNT_TYPE_UNMASKED` is safe on microVM. Files of the rootfs and volumes show the owners the host records: virtiofsd shifts their IDs by 65536. The mapping covers the subordinate ID ranges that images list in `/etc/subuid` and `/etc/subgid`, such as `100000:65536`. The pool's `SandboxConfig` must name a guest image whose kata-agent can create a container in a user namespace. The stock Kata 4.4.0 kata-agent cannot: it creates the PID namespace before the user namespace and fails with `EPERM`. List `user-namespaces-v1` in `capabilities` on the `SandboxConfig` version of such a guest.
+- **gVisor.** The Sentry is already the actor's own kernel, with no host settings to protect, and runsc ignores masked and read-only paths. The containers keep the Sentry's IDs, and user namespaces created inside the actor work.
+
+Rootless Docker ran in both classes as user 1000 with `SETUID`, `SETGID` and `DAC_OVERRIDE` in `securityContext.capabilities.add` and an `/etc/subuid` range. On microVM, `newuidmap` and `newgidmap` must be built with shadow's capability support, which drops back to the caller's user before writing the map. Debian's build writes the map as root, and the guest kernel then requires `CAP_SYS_ADMIN`, which a container does not have. On gVisor, `dockerd` cannot turn on IP forwarding in its network namespace ([gvisor#1833](https://github.com/google/gvisor/issues/1833)), so start it under `rootlesskit` with `--bridge=none --iptables=false --ip-forward=false`, run its containers on host networking, and publish their ports through `rootlesskit`'s API.
+
+The scheduler places an actor with `hostUsers: false` only on workers that declare support for the field (worker capability `user-namespaces-v1`). Every gVisor worker of a version with the field declares it. A microVM worker declares it for each runtime whose `SandboxConfig` version lists it in `capabilities`. List it only for a guest image that can create the namespace. An actor with `hostUsers: false` starts only under a default runtime that has it, and a memory snapshot taken in a user namespace on microVM restores its memory only under a runtime that has it.
+
+An actor with a container that sets `procMount: PROC_MOUNT_TYPE_UNMASKED` also needs worker capability `unmasked-proc-v1`. Every worker of a version with the field declares it.
+
 ### Per-container limits
 
 A container may cap its own CPU and memory so it cannot starve or kill its siblings in the same actor (on a template whose `workerSelector` targets a microVM pool):
@@ -423,6 +449,17 @@ Per-container limits are microVM only today. gVisor applies cgroup limits at the
 These limits subdivide the sandbox that [`resources`](#sandbox-right-sizing-resources) already sized; a container that declares none is bounded by the guest as a whole, not by a copy of the actor's total. A microVM guest's memory is `resources.limits.memoryBytes`, and its vCPU count is `resources.limits.cpuMillicores` rounded up to whole cores. A container limit above either ceiling can never bind, so the actor fails to start with an error naming both the limit and the ceiling.
 
 Each limit is validated on its own at apply, but the sum across the actor's containers is only checked when the actor first runs, against the real guest size. A template whose limits do not fit is accepted by the API server and fails on its first actor.
+
+### Container Devices (`devices`)
+
+> [!IMPORTANT]
+> `devices` is a **preview** feature. Enable the `ContainerDevices` gate on
+> `ate-api-server` and send the preview header. See
+> [Preview Gates](preview-gates.md).
+
+`devices` lists devices of the actor's sandbox kernel to create in the container, each mode `0666`: `/dev/fuse` for FUSE file systems such as `fuse-overlayfs`, and `/dev/net/tun` for user-mode networking such as `slirp4netns`. They are devices of the guest kernel on microVM and of the Sentry on gVisor, not of the node. On gVisor both already exist in every container. Opening `/dev/net/tun` to create an interface still needs `NET_ADMIN` over a network namespace, which a container has only in one it created inside its own user namespace.
+
+The scheduler places an actor with a container that sets `devices` only on workers that declare support for the field (worker capability `container-devices-v1`). Every worker of a version with the field declares it.
 
 ### Container Wakeup Probe (`wakeupProbe`)
 
@@ -607,6 +644,7 @@ Each entry of `versions` (`SandboxVersionConfig`):
 | `name` | `string` | **Required.** Identifies the version within the config. A DNS label (lower-case alphanumerics and `-`, at most 63 characters). |
 | `state` | `string` | Optional. `Enabled` (default) or `Disabled`. The version named by `defaultVersion` cannot be `Disabled`. |
 | `assets` | `map[arch]map[name]AssetFile` | Content-addressed files atelet fetches, keyed by architecture (`amd64`, `arm64`) then asset name. gVisor expects a `gvisor` asset (the release's `gvisor.tar.zstd`), which atelet auto-extracts. A microVM backend expects several. Each `AssetFile` is a `{ url, sha256 }` pair; `url` is at most 2048 bytes. A `ValidatingAdmissionPolicy` enforces each class's required assets on every version. atelet holds no storage credentials: it fetches every URL through the node's object-store plugin (`AssetProvider`), with the plugin's credentials. Which schemes work depends on the plugin; the in-tree one serves only its storage backend's scheme, `gs://` on GCS and `s3://` on S3, as `<bucket>/<object>`, and rejects other schemes without reading them. A `gs://` URL the plugin cannot serve (it has no such object, rejects the URL, does not implement `AssetProvider`, is unreachable, or fails with an error it does not recognize, such as GCS refusing its credentials for a public bucket) is then read anonymously, which serves public buckets such as `gs://gvisor`; any other refusal by the plugin is final. The plugin returns an object only if its content matches `sha256`, and refuses any URL under a snapshot location (a snapshot location followed by `/atespaces/`), so assets must not be stored there. On GKE, substrate-gke's setup-gcp lets the plugin read only the asset bucket, `<BUCKET_NAME>-assets`, so keep assets there. atelet verifies the sha256 again before using an asset. Its logs and errors show an asset URL as `scheme://host/path`. |
+| `capabilities` | `[]string` | Optional. Worker capability tokens this version's sandbox supports that a worker cannot know on its own. A worker declares them for this version's runtime. `user-namespaces-v1` says a microVM guest's kata-agent can create a container in a user namespace (see [User Namespaces](#user-namespaces-hostusers)). |
 
 A cluster-wide gVisor `SandboxConfig` (`gvisor-default`, annotated as the class default) is installed with the platform, so gVisor `WorkerPool`s use it automatically without any extra setup. Custom `gvisor` `SandboxConfig`s require gVisor release `20261026.0` or newer (for `runsc cpu-features --bitmask` and `-no-root-container` restore).
 
@@ -773,7 +811,8 @@ Registers a new logical actor in the system.
     *   `actor`: `Actor` — the actor to create. Its `metadata` carries the atespace and name (name must be a DNS-1123 label); the `actor_template` ref (atespace + name) selects the `ActorTemplate`.
     *   `actor.source_tag`: (Optional) `ObjectRef` of a `Tag` to seed the actor from. The tag must be taken under the same `ActorTemplate`, must not be marked for deletion, and must be either in the actor's own atespace or `PUBLISHED`. Nothing is copied: the new actor's `status.snapshots` points at the tag's snapshot, under the tag's prefix, until its own first suspend.
     *   `actor.worker_selector`: (Optional) Per-actor `WorkerSelector` merged with the template's `worker_selector` at resume time (actor keys override template keys).
-*   **Response:** the initialized `Actor`.
+    *   `options.request_id`: (Optional) A lowercase UUID the client picks for this create. If an actor with the same atespace and name exists and was created with this `request_id`, `CreateActor` returns that actor as it is now, so a retry after a lost response succeeds. Otherwise the create runs as usual. The ID is kept with the actor, so once the actor is deleted, a retry creates a new one.
+*   **Response:** the initialized `Actor`, or the existing one for a create that matches its `options.request_id`.
 
 #### `UpdateActor`
 Replaces the mutable fields of an existing actor with the ones in the request (`kubectl ate update actor`).

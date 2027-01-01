@@ -225,13 +225,59 @@ func TestWorkloadIDs(t *testing.T) {
 		}
 		containers = append(containers, &ateworkerpb.Container{Name: name, ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/app"}}})
 	}
-	ctrs, err := (&AteWorkerService{}).buildActorContainers("uid", dirs, containers)
+	ctrs, err := (&AteWorkerService{}).buildActorContainers("uid", dirs, containers, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := workloadIDs(ctrs)
 	if want := []string{"c_counter", "c_w"}; !slices.Equal(got, want) {
 		t.Errorf("workloadIDs() = %v, want %v", got, want)
+	}
+}
+
+// The actor's user namespace reaches each container's spec, with the
+// container's own unmasked /proc, on boot and restore alike, and virtiofsd
+// then translates IDs to match. Without it, an unmasked /proc is refused.
+func TestBuildActorContainers_UserNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		userNamespace bool
+		unmasked      bool
+		wantErr       bool
+	}{
+		{name: "default"},
+		{name: "user namespace", userNamespace: true},
+		{name: "user namespace, unmasked", userNamespace: true, unmasked: true},
+		{name: "unmasked without a user namespace", unmasked: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := &ateworkerpb.ActorDirs{OciBundleDir: t.TempDir()}
+			if err := os.MkdirAll(filepath.Join(ociBundlePath(dirs, "app"), "rootfs"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			containers := []*ateworkerpb.Container{{Name: "app", ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/app"}, UnmaskedProc: tc.unmasked}}}
+			ctrs, err := (&AteWorkerService{}).buildActorContainers("uid", dirs, containers, tc.userNamespace)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("buildActorContainers() = nil error, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := ctrs[0].spec
+			userNS := slices.ContainsFunc(spec.Linux.Namespaces, func(ns specs.LinuxNamespace) bool { return ns.Type == specs.UserNamespace })
+			if userNS != tc.userNamespace || (len(spec.Linux.UIDMappings) > 0) != tc.userNamespace {
+				t.Errorf("namespaces %v, uid mappings %v; want a user namespace = %v", spec.Linux.Namespaces, spec.Linux.UIDMappings, tc.userNamespace)
+			}
+			if masked := len(spec.Linux.MaskedPaths) > 0; masked == tc.unmasked {
+				t.Errorf("masked paths %v, want masks = %v", spec.Linux.MaskedPaths, !tc.unmasked)
+			}
+			if got := virtiofsdOptions(resolvedRuntime{}, "uid", nil, nil, ctrs).UserNamespace; got != tc.userNamespace {
+				t.Errorf("virtiofsdOptions().UserNamespace = %v, want %v", got, tc.userNamespace)
+			}
+		})
 	}
 }
 

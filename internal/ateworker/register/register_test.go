@@ -360,6 +360,15 @@ func TestReconcilerSync(t *testing.T) {
 	reqV2 := buildRuntimesRequest(epoch, &v2.SandboxClasses[0], workerAttrs, nil)
 	caps := []string{"cap-a-v1", "cap-b-v1"}
 	reqV1WithCaps := buildRuntimesRequest(epoch, &v1.SandboxClasses[0], workerAttrs, caps)
+	// v2 with capabilities on its runtimes: the worker declares its own for
+	// the class, and reports each runtime's with that runtime.
+	v2Caps := gvisorFile(v2.SandboxClasses[0].DefaultRuntime.Version, v1.SandboxClasses[0].DefaultRuntime.Version)
+	v2Caps.SandboxClasses[0].DefaultRuntime.Capabilities = []string{"cap-b-v1", "cap-c-v1"}
+	v2Caps.SandboxClasses[0].RestorableRuntimes[0].Capabilities = []string{"cap-d-v1"}
+	reqV2Caps := proto.CloneOf(reqV2)
+	reqV2Caps.GetSandboxClasses()[0].DeclaredCapabilities = &ateletpb.WorkerCapabilities{Supported: caps}
+	reqV2Caps.GetSandboxClasses()[0].GetDefaultRuntime().Capabilities = &ateletpb.WorkerCapabilities{Supported: []string{"cap-b-v1", "cap-c-v1"}}
+	reqV2Caps.GetSandboxClasses()[0].GetRestorableRuntimes()[0].Capabilities = &ateletpb.WorkerCapabilities{Supported: []string{"cap-d-v1"}}
 
 	tests := []struct {
 		name           string
@@ -465,6 +474,17 @@ func TestReconcilerSync(t *testing.T) {
 			capabilities:   caps,
 			wantCalls:      []*ateletpb.SetWorkerSandboxRuntimesRequest{reqV1WithCaps},
 			wantRegistered: reqV1WithCaps,
+		},
+		{
+			name: "reports each runtime's capabilities",
+			setupFile: func(t *testing.T, path string) {
+				if _, err := sandboxruntimes.Write(path, v2Caps); err != nil {
+					t.Fatal(err)
+				}
+			},
+			capabilities:   caps,
+			wantCalls:      []*ateletpb.SetWorkerSandboxRuntimesRequest{reqV2Caps},
+			wantRegistered: reqV2Caps,
 		},
 		{
 			name: "unchanged file is a no-op",

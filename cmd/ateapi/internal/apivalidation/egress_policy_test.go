@@ -546,11 +546,25 @@ func TestValidateEgressPolicyRules(t *testing.T) {
 			Effects:   &ateapi.HttpRuleEffects{ReplaceHeaders: []*ateapi.CredentialHeader{h}},
 		}}
 	}
+	// wideHTTPRule is an http rule for api.example.com on port 80, filled out
+	// with other hostnames and ports to the given counts.
+	wideHTTPRule := func(hostnames, ports int) *ateapi.EgressRule {
+		r := &ateapi.EgressRule{Http: &ateapi.HttpRule{Hostnames: []string{"api.example.com"}, Ports: portNumbers(80)}}
+		for i := 1; i < hostnames; i++ {
+			r.Http.Hostnames = append(r.Http.Hostnames, fmt.Sprintf("api%d.example.com", i))
+		}
+		for i := 1; i < ports; i++ {
+			r.Http.Ports.Numbers = append(r.Http.Ports.Numbers, int32(8000+i))
+		}
+		return r
+	}
 
 	tests := []struct {
 		name   string
 		mutate func(*ateapi.EgressPolicy)
 		want   field.ErrorList
+		// exact also compares the value and detail of each error.
+		exact bool
 	}{{
 		name: "valid",
 	}, {
@@ -978,6 +992,107 @@ func TestValidateEgressPolicyRules(t *testing.T) {
 		want: field.ErrorList{
 			field.Invalid(rules.Index(2).Child("tls_passthrough", "hostnames").Index(0), "*.example.com", `ties with egress_policy.rules[1].https.hostnames[0] on port 443`),
 		},
+	}, {
+		name: "rules at the per-rule limits still tie",
+		mutate: func(p *ateapi.EgressPolicy) {
+			for range 2 {
+				p.Rules = append(p.Rules, wideHTTPRule(maxRuleHostnames, maxRulePortNumbers))
+			}
+		},
+		// Rule 1 ties with rule 0 on one pair. Rule 2 ties on all its pairs.
+		want: func() field.ErrorList {
+			hostname := rules.Index(2).Child("http", "hostnames").Index(0)
+			want := field.ErrorList{
+				field.Invalid(rules.Index(1).Child("http", "hostnames").Index(0), "api.example.com", `ties with egress_policy.rules[0].http.hostnames[0] on port 80`),
+				field.Invalid(hostname, "api.example.com", `ties with egress_policy.rules[0].http.hostnames[0] on port 80`),
+			}
+			for i := 1; i < maxTieErrors-1; i++ {
+				want = append(want, field.Invalid(hostname, "api.example.com", fmt.Sprintf("ties with egress_policy.rules[1].http.hostnames[0] on port %d", 8000+i)))
+			}
+			return append(want, field.Invalid(rules, field.OmitValueType{}, fmt.Sprintf("%d ties in total; only the first %d are listed", 1+maxRuleHostnames*maxRulePortNumbers, maxTieErrors)))
+		}(),
+		exact: true,
+	}, {
+		name: "a rule over the hostname limit does not tie",
+		mutate: func(p *ateapi.EgressPolicy) {
+			p.Rules = append(p.Rules, wideHTTPRule(maxRuleHostnames+1, 1))
+		},
+		want: field.ErrorList{
+			field.TooMany(rules.Index(1).Child("http", "hostnames"), maxRuleHostnames+1, maxRuleHostnames).WithOrigin("maxItems"),
+		},
+	}, {
+		name: "a rule over the port limit does not tie",
+		mutate: func(p *ateapi.EgressPolicy) {
+			p.Rules = append(p.Rules, wideHTTPRule(1, maxRulePortNumbers+1))
+		},
+		want: field.ErrorList{
+			field.TooMany(rules.Index(1).Child("http", "ports", "numbers"), maxRulePortNumbers+1, maxRulePortNumbers).WithOrigin("maxItems"),
+		},
+	}, {
+		name: "ties past the first maxTieErrors are counted, not listed",
+		mutate: func(p *ateapi.EgressPolicy) {
+			for range 2 {
+				r := &ateapi.HttpRule{}
+				for i := range maxTieErrors + 2 {
+					r.Hostnames = append(r.Hostnames, fmt.Sprintf("api%d.example.org", i))
+				}
+				p.Rules = append(p.Rules, &ateapi.EgressRule{Http: r})
+			}
+		},
+		want: func() field.ErrorList {
+			var want field.ErrorList
+			for i := range maxTieErrors {
+				want = append(want, field.Invalid(rules.Index(2).Child("http", "hostnames").Index(i), fmt.Sprintf("api%d.example.org", i), fmt.Sprintf("ties with egress_policy.rules[1].http.hostnames[%d] on port 80", i)))
+			}
+			return append(want, field.Invalid(rules, field.OmitValueType{}, fmt.Sprintf("%d ties in total; only the first %d are listed", maxTieErrors+2, maxTieErrors)))
+		}(),
+		exact: true,
+	}, {
+		name: "a repeated port counts each tie once",
+		mutate: func(p *ateapi.EgressPolicy) {
+			first := &ateapi.HttpRule{Hostnames: []string{"api0.example.org", "api1.example.org"}}
+			second := &ateapi.HttpRule{Hostnames: []string{"api0.example.org", "api1.example.org"}, Ports: portNumbers(80)}
+			for range maxTieErrors {
+				second.Ports.Numbers = append(second.Ports.Numbers, 80)
+			}
+			p.Rules = append(p.Rules, &ateapi.EgressRule{Http: first}, &ateapi.EgressRule{Http: second})
+		},
+		want: func() field.ErrorList {
+			want := field.ErrorList{
+				field.Invalid(rules.Index(2).Child("http", "hostnames").Index(0), "api0.example.org", "ties with egress_policy.rules[1].http.hostnames[0] on port 80"),
+				field.Invalid(rules.Index(2).Child("http", "hostnames").Index(1), "api1.example.org", "ties with egress_policy.rules[1].http.hostnames[1] on port 80"),
+			}
+			for i := range maxTieErrors {
+				want = append(want, field.Duplicate(rules.Index(2).Child("http", "ports", "numbers").Index(i+1), int32(80)))
+			}
+			return want
+		}(),
+	}, {
+		name: "a repeated hostname counts each tie once",
+		mutate: func(p *ateapi.EgressPolicy) {
+			first := &ateapi.HttpRule{Hostnames: []string{"api0.example.org", "api1.example.org"}}
+			second := &ateapi.HttpRule{}
+			for range maxTieErrors + 1 {
+				second.Hostnames = append(second.Hostnames, "api0.example.org")
+			}
+			second.Hostnames = append(second.Hostnames, "api1.example.org")
+			// A later rule still ties with the first rule that listed the pair.
+			third := &ateapi.HttpRule{Hostnames: []string{"api0.example.org"}}
+			p.Rules = append(p.Rules, &ateapi.EgressRule{Http: first}, &ateapi.EgressRule{Http: second}, &ateapi.EgressRule{Http: third})
+		},
+		want: func() field.ErrorList {
+			hostnames := rules.Index(2).Child("http", "hostnames")
+			want := field.ErrorList{
+				field.Invalid(hostnames.Index(0), "api0.example.org", "ties with egress_policy.rules[1].http.hostnames[0] on port 80"),
+				field.Invalid(hostnames.Index(maxTieErrors+1), "api1.example.org", "ties with egress_policy.rules[1].http.hostnames[1] on port 80"),
+				field.Invalid(rules.Index(3).Child("http", "hostnames").Index(0), "api0.example.org", "ties with egress_policy.rules[1].http.hostnames[0] on port 80"),
+			}
+			for i := range maxTieErrors {
+				want = append(want, field.Duplicate(hostnames.Index(i+1), "api0.example.org"))
+			}
+			return want
+		}(),
+		exact: true,
 	}, {
 		name: "missing static header",
 		mutate: func(p *ateapi.EgressPolicy) {
@@ -1463,7 +1578,12 @@ func TestValidateEgressPolicyRules(t *testing.T) {
 				tc.mutate(req.EgressPolicy)
 			}
 			defaults.Apply(req.EgressPolicy)
-			assertValidateErr(t, ValidateCreateActorEgressPolicyRequest(context.Background(), gates, req), tc.want)
+			got := ValidateCreateActorEgressPolicyRequest(context.Background(), gates, req)
+			if tc.exact {
+				field.ErrorMatcher{}.ByType().ByField().ByOrigin().ByValue().ByDetailExact().Test(t, tc.want, got)
+				return
+			}
+			assertValidateErr(t, got, tc.want)
 		})
 	}
 }

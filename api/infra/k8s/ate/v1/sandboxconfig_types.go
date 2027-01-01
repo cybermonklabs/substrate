@@ -126,6 +126,17 @@ type SandboxVersionConfig struct {
 	//
 	// +optional
 	Assets map[string]map[string]AssetFile `json:"assets,omitempty"`
+	// capabilities are worker capability tokens that this version's sandbox
+	// supports and that a worker cannot know on its own, such as
+	// user-namespaces-v1 for a microVM guest whose kata-agent can create a
+	// container in a user namespace. A worker declares them for this
+	// version's runtime.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // SandboxConfigSpec is the desired state of a SandboxConfig.

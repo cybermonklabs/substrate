@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -273,6 +274,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 		templateAtespace: req.GetActorTemplateAtespace(),
 		templateName:     req.GetActorTemplateName(),
 		containers:       req.GetSpec().GetContainers(),
+		userNamespace:    req.GetSpec().GetUserNamespace(),
 		assetPaths:       req.GetRuntimeAssetPaths(),
 		egressGateway:    req.GetEgressGateway(),
 		size:             sizing.FromLimits(req.GetResources().GetLimits()),
@@ -319,7 +321,9 @@ type actorBootParams struct {
 	templateAtespace string
 	templateName     string
 	containers       []*ateworkerpb.Container
-	assetPaths       map[string]string
+	// userNamespace runs the containers in the actor's user namespace.
+	userNamespace bool
+	assetPaths    map[string]string
 	// egressGateway is nil unless actor TCP should be redirected through atunnel.
 	egressGateway *ateworkerpb.EgressGateway
 	// size is the actor's declared limits (from the ActorTemplate), supplied on
@@ -488,7 +492,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 
 	// Prepare each container's OCI spec + record its bundle rootfs (the overlay
 	// lower the host merges under the container's writable upper).
-	ctrs, err := s.buildActorContainers(p.actorUID, p.actorDirs, containers)
+	ctrs, err := s.buildActorContainers(p.actorUID, p.actorDirs, containers, p.userNamespace)
 	if err != nil {
 		return err
 	}
@@ -661,13 +665,13 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 // and records the bundle rootfs that backs the overlay's RO lower. No host disk is
 // mounted here — the merged overlays are assembled in stageMergedRootfs after the
 // sandbox state is clean. Both RunWorkload and RestoreWorkload go through here.
-func (s *AteWorkerService) buildActorContainers(actorUID string, actorDirs *ateworkerpb.ActorDirs, containers []*ateworkerpb.Container) ([]actorContainer, error) {
+func (s *AteWorkerService) buildActorContainers(actorUID string, actorDirs *ateworkerpb.ActorDirs, containers []*ateworkerpb.Container, userNamespace bool) ([]actorContainer, error) {
 	ctrs := make([]actorContainer, len(containers))
 	for i, c := range containers {
 		cn := c.GetName()
 		bundle := ociBundlePath(actorDirs, cn)
-		spec := ocispec.Build(ocispec.Options{ActorUID: actorUID, ActorDirs: actorDirs, Container: c})
-		if err := ocispec.ShapeMicroVM(spec, ocispec.MicroVMOptions{ActorDirs: actorDirs, ContainerName: cn}); err != nil {
+		spec := ocispec.Build(ocispec.Options{ActorUID: actorUID, ActorDirs: actorDirs, Container: c, UserNamespace: userNamespace})
+		if err := ocispec.ShapeMicroVM(spec, ocispec.MicroVMOptions{ActorDirs: actorDirs, ContainerName: cn, UnmaskedProc: c.GetContainerSpec().GetUnmaskedProc(), UserNamespace: userNamespace}); err != nil {
 			return nil, fmt.Errorf("while shaping the OCI spec for %q: %w", cn, err)
 		}
 		// Compose the bundle rootfs from the node's cached image layers (an
@@ -734,17 +738,28 @@ func (s *AteWorkerService) stageMergedRootfs(ctx context.Context, rr resolvedRun
 		}
 	}
 	vfsdLog, _ := os.OpenFile(virtiofsdLogPath(id), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	vfsdProc, err := kata.StartVirtiofsd(ctx, kata.VirtiofsdOptions{
-		Binary:      rr.virtiofsd,
-		SocketPath:  kata.VirtiofsdSocketPath(id),
-		SharedDir:   kata.SharedDir(id),
-		Log:         vfsdLog,
-		SysProcAttr: procAttr,
-	})
+	vfsdProc, err := kata.StartVirtiofsd(ctx, virtiofsdOptions(rr, id, vfsdLog, procAttr, ctrs))
 	if err != nil {
 		return nil, fmt.Errorf("while starting virtiofsd: %w", err)
 	}
 	return vfsdProc, nil
+}
+
+// virtiofsdOptions configures the virtiofsd serving actor id's share. When
+// ctrs run in a user namespace, it shows the files with the owners that
+// namespace expects. ShapeMicroVM gives every container the same mapping, or
+// none.
+func virtiofsdOptions(rr resolvedRuntime, id string, log *os.File, procAttr *syscall.SysProcAttr, ctrs []actorContainer) kata.VirtiofsdOptions {
+	return kata.VirtiofsdOptions{
+		Binary:      rr.virtiofsd,
+		SocketPath:  kata.VirtiofsdSocketPath(id),
+		SharedDir:   kata.SharedDir(id),
+		Log:         log,
+		SysProcAttr: procAttr,
+		UserNamespace: slices.ContainsFunc(ctrs, func(c actorContainer) bool {
+			return c.spec.Linux != nil && len(c.spec.Linux.UIDMappings) > 0
+		}),
+	}
 }
 
 // kernelParams returns the guest kernel params

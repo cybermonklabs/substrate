@@ -33,7 +33,7 @@ Everything here but `/var/lib/atelet/cache-boot-id` lives under
 |---|---|
 | `sandbox-asset-cache/` | The cache (`--sandbox-asset-cache-dir`). `entries/<sha256 of key>/data` is a cached file or extracted tree, published read-only with execute bits kept; `tmp/` holds in-flight downloads; `.rm-*` are retired entries awaiting removal. An entry directory's mtime is its last-use clock. |
 | `actors/<actor uid>/sandbox-assets/` | The actor's assets, each a hard link into the cache, named by asset name. The only location a worker runs a sandbox binary from; the worker checks that a request names the actor's own directory. `sandbox-assets.staging/` beside it exists only while a Run fetches. |
-| `workers/<pod uid>/sandbox-runtimes.json` | What each worker advertises to the control plane, written by `atelet`. |
+| `workers/<pod uid>/sandbox-runtimes-v2.json` | What each worker advertises to the control plane, written by `atelet`. `sandbox-runtimes.json` beside it holds the same without the runtimes' capabilities, for a worker of the previous release. |
 | `workers/<pod uid>/default-runtime/<hash>/` | The worker's default runtimes, one directory per default its file advertises, by bundle hash, one per sandbox class, linked in from the cache by the worker sandbox syncer as it builds the file. These links are what keeps a default runtime cached while no actor runs it; the syncer removes a directory when the file stops naming its runtime, and they all go with the worker's directory when the pod does. |
 | `sandbox-asset-scratch/` | Short-lived destinations for fetches that have no actor and no worker directory to link into: the assets the worker sandbox syncer stages to verify a restorable version, and the `runsc` it probes for CPU features. Wiped at startup. |
 | `sandbox-runtime-index.json` | The runtime index serialized: every runtime a worker on this node has advertised, by hash, with the asset record the hash was computed from. |
@@ -83,7 +83,7 @@ pool runs, hashes every enabled version, and:
   runs them; stages each restorable version's assets once per `atelet`
   process to verify them; probes what a snapshot taken on the runtime must
   find again (CPU features for gVisor, once per `runsc` digest; host CPU
-  identity for microVM); and writes the worker's `sandbox-runtimes.json`,
+  identity for microVM); and writes the worker's `sandbox-runtimes-v2.json`,
   from which the worker registers;
 - records what the worker now advertises, which is what the written file
   says;

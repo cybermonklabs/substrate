@@ -52,8 +52,9 @@ type Constraints struct {
 	// when unset.
 	MinFidelity ateapi.SnapshotFidelity
 
-	// RequiredCapabilities is the set of snapshot capabilities the worker's
-	// sandbox class must advertise. Unlike SnapshotRuntime it is never relaxed.
+	// RequiredCapabilities is the set of capabilities the worker's sandbox
+	// class must advertise: the snapshot's and the template's. Unlike
+	// SnapshotRuntime it is never relaxed.
 	RequiredCapabilities CapabilityRequirement
 
 	// TemplateSelector and ActorSelector must both match the worker's labels.
@@ -362,7 +363,10 @@ func matchesStaticAnyState(worker *ateapi.Worker, constraints Constraints) bool 
 	if constraints.SandboxClass != "" && workerClass != constraints.SandboxClass {
 		return false
 	}
-	if !constraints.RequiredCapabilities.WorkerMatches(worker.GetStatus(), workerClass) {
+	// A capability of one runtime counts only when the actor runs under it:
+	// the default for a cold boot, or the runtime that restores its memory.
+	rt, _ := constraints.SnapshotRuntime.BestRuntime(worker.GetStatus())
+	if !constraints.RequiredCapabilities.WorkerMatches(worker.GetStatus(), workerClass, rt) {
 		return false
 	}
 	set := labels.Set(worker.GetLabels())

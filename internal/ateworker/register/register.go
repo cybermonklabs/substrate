@@ -167,9 +167,13 @@ func buildCompat(attrs, workerAttrs sandboxruntimes.Attributes) *ateletpb.Versio
 }
 
 // buildRuntime converts one runtime of the sandbox runtimes file into a
-// WorkerSandboxRuntime.
+// WorkerSandboxRuntime, with the capabilities the file lists for it.
 func buildRuntime(rt sandboxruntimes.Runtime, workerAttrs sandboxruntimes.Attributes) *ateletpb.WorkerSandboxRuntime {
-	return &ateletpb.WorkerSandboxRuntime{Version: buildCompat(rt.Version, workerAttrs)}
+	out := &ateletpb.WorkerSandboxRuntime{Version: buildCompat(rt.Version, workerAttrs)}
+	if len(rt.Capabilities) > 0 {
+		out.Capabilities = &ateletpb.WorkerCapabilities{Supported: slices.Clone(rt.Capabilities)}
+	}
+	return out
 }
 
 // buildRuntimesRequest builds the SetWorkerSandboxRuntimesRequest for one
