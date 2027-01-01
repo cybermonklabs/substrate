@@ -21,19 +21,21 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"go.ate.dev/substrate/internal/e2e/procstatus"
+	"go.ate.dev/substrate/internal/nodepath"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 )
 
-// testserverImage resolves the e2e testserver image, whose kill and procstatus
-// subcommands run inside the worker's PID namespace.
+// testserverImage resolves the e2e testserver image, whose kill, procstatus
+// and stat subcommands run in ephemeral containers of a worker pod.
 func testserverImage(t *testing.T) string {
 	t.Helper()
 	manifest := filepath.Join(t.TempDir(), "image.yaml")
@@ -78,10 +80,37 @@ func ReadWorkerProcessStatus(ctx context.Context, t *testing.T, clients *Clients
 	return procs
 }
 
+// WorkerNodeFileOwner returns the UID and GID that own path on the node of
+// the worker pod namespace/podName. path must be under nodepath.BasePath, the
+// node directory every worker pod mounts.
+func WorkerNodeFileOwner(ctx context.Context, t *testing.T, clients *Clients, namespace, podName, path string) (uid, gid uint32) {
+	t.Helper()
+	pod, err := clients.K8s.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting worker pod %s/%s: %v", namespace, podName, err)
+	}
+	i := slices.IndexFunc(pod.Spec.Volumes, func(v corev1.Volume) bool {
+		return v.HostPath != nil && v.HostPath.Path == nodepath.BasePath
+	})
+	if i < 0 {
+		t.Fatalf("worker pod %s/%s has no hostPath volume for %s", namespace, podName, nodepath.BasePath)
+	}
+	out := runInWorkerPIDNamespace(ctx, t, clients, namespace, podName, "stat", []string{"stat", path}, corev1.VolumeMount{
+		Name:             pod.Spec.Volumes[i].Name,
+		MountPath:        nodepath.BasePath,
+		ReadOnly:         true,
+		MountPropagation: ptr.To(corev1.MountPropagationHostToContainer),
+	})
+	if _, err := fmt.Sscanf(strings.TrimSpace(out), "%d:%d", &uid, &gid); err != nil {
+		t.Fatalf("parsing stat output from %s/%s: %v\n%s", namespace, podName, err, out)
+	}
+	return uid, gid
+}
+
 // runInWorkerPIDNamespace runs one testserver subcommand in an ephemeral
-// container that shares the worker container's PID namespace, waits for it to
-// exit cleanly and returns what it wrote to stdout.
-func runInWorkerPIDNamespace(ctx context.Context, t *testing.T, clients *Clients, namespace, podName, prefix string, args []string) string {
+// container that shares the worker container's PID namespace and mounts
+// mounts, waits for it to exit cleanly and returns what it wrote to stdout.
+func runInWorkerPIDNamespace(ctx context.Context, t *testing.T, clients *Clients, namespace, podName, prefix string, args []string, mounts ...corev1.VolumeMount) string {
 	t.Helper()
 	image := testserverImage(t)
 	pods := clients.K8s.CoreV1().Pods(namespace)
@@ -95,9 +124,10 @@ func runInWorkerPIDNamespace(ctx context.Context, t *testing.T, clients *Clients
 		pod.Spec.EphemeralContainers = append(pod.Spec.EphemeralContainers, corev1.EphemeralContainer{
 			TargetContainerName: "worker",
 			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
-				Name:  name,
-				Image: image,
-				Args:  args,
+				Name:         name,
+				Image:        image,
+				Args:         args,
+				VolumeMounts: mounts,
 				// root, like the sandbox processes, which also run unconfined, and
 				// the default AppArmor profile, enforced on GKE, may not signal
 				// them or read their /proc entries

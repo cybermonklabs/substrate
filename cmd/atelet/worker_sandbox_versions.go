@@ -89,9 +89,10 @@ type sandboxPlan struct {
 // versionPlan is one SandboxConfig version projected onto this node's
 // architecture.
 type versionPlan struct {
-	name      string
-	isDefault bool
-	rec       *sandboxAssetsRecord
+	name         string
+	isDefault    bool
+	rec          *sandboxAssetsRecord
+	capabilities []string
 }
 
 // workerSandboxResolver finds the SandboxConfig a worker on this node runs:
@@ -189,14 +190,14 @@ func planVersions(cfg *atev1.SandboxConfig) ([]versionPlan, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: SandboxConfig %q, default version %q has no assets for architecture %q", errPermanent, cfg.Name, def.Name, runtime.GOARCH)
 	}
-	vers := []versionPlan{{name: def.Name, isDefault: true, rec: defRec}}
+	vers := []versionPlan{{name: def.Name, isDefault: true, rec: defRec, capabilities: def.Capabilities}}
 	for i := range cfg.Spec.Versions {
 		v := &cfg.Spec.Versions[i]
 		if v.Name == def.Name || (v.State != nil && *v.State == atev1.SandboxVersionStateDisabled) {
 			continue
 		}
 		if rec, ok := recordForArch(cfg, v); ok {
-			vers = append(vers, versionPlan{name: v.Name, rec: rec})
+			vers = append(vers, versionPlan{name: v.Name, rec: rec, capabilities: v.Capabilities})
 		}
 	}
 	return vers, nil
@@ -293,10 +294,11 @@ func (s *workerSandboxSyncer) buildFile(ctx context.Context, uid string, plan *s
 			continue
 		}
 		seen[v.hash] = true
+		rt := sandboxruntimes.Runtime{Version: attrs, Capabilities: slices.Clone(v.capabilities)}
 		if v.isDefault {
-			class.DefaultRuntime = sandboxruntimes.Runtime{Version: attrs}
+			class.DefaultRuntime = rt
 		} else {
-			class.RestorableRuntimes = append(class.RestorableRuntimes, sandboxruntimes.Runtime{Version: attrs})
+			class.RestorableRuntimes = append(class.RestorableRuntimes, rt)
 		}
 	}
 	// One class per pool today.
@@ -690,9 +692,15 @@ func writtenVersions(hashed []hashedVersion, file *sandboxruntimes.File) []hashe
 	return out
 }
 
-// write replaces the pod's file if its content changed. The build created
-// the pod's directory when it staged the default (see stageDefault).
+// write replaces the pod's files if their content changed: first
+// nodepath.SandboxRuntimesFileName without the runtimes' capabilities, for a
+// worker of the previous release, then the file the pod's worker reads. The
+// build created the pod's directory when it staged the default (see
+// stageDefault).
 func (s *workerSandboxSyncer) write(ctx context.Context, uid, config string, want *sandboxruntimes.File) error {
+	if _, err := sandboxruntimes.Write(filepath.Join(s.podDir(uid), nodepath.SandboxRuntimesFileName), withoutCapabilities(want)); err != nil {
+		return err
+	}
 	wrote, err := sandboxruntimes.Write(s.runtimesFile(uid), want)
 	if err != nil {
 		return err
@@ -710,6 +718,21 @@ func (s *workerSandboxSyncer) write(ctx context.Context, uid, config string, wan
 	return nil
 }
 
+// withoutCapabilities returns a copy of f whose runtimes list no
+// capabilities.
+func withoutCapabilities(f *sandboxruntimes.File) *sandboxruntimes.File {
+	out := &sandboxruntimes.File{SandboxClasses: slices.Clone(f.SandboxClasses)}
+	for i := range out.SandboxClasses {
+		c := &out.SandboxClasses[i]
+		c.DefaultRuntime.Capabilities = nil
+		c.RestorableRuntimes = slices.Clone(c.RestorableRuntimes)
+		for j := range c.RestorableRuntimes {
+			c.RestorableRuntimes[j].Capabilities = nil
+		}
+	}
+	return out
+}
+
 func (s *workerSandboxSyncer) runtimesFile(uid string) string {
-	return filepath.Join(s.podDir(uid), nodepath.SandboxRuntimesFileName)
+	return filepath.Join(s.podDir(uid), nodepath.SandboxRuntimesV2FileName)
 }

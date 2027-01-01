@@ -420,7 +420,12 @@ func (w *ActorWorkflow) validateAssignedWorker(ctx context.Context, actorRef res
 		return nil, apierror.Aborted("actor %s has moved off worker %s since it was read", actorRef, worker.GetMetadata().GetName())
 	}
 	constraints := schedulingConstraints(actor, actorTemplate)
-	if !w.scheduler.Applies(worker, constraints) {
+	// The restore runs under the runtime the assignment records, which can
+	// differ from the one Applies checks. When the actor requires
+	// capabilities, the worker must still report that runtime with them.
+	caps := constraints.RequiredCapabilities
+	stamped := hardware.NewRequirement(actor.GetStatus().GetWorkerAssignment().GetSandboxRuntime()).Where(caps.RuntimeMatches)
+	if !w.scheduler.Applies(worker, constraints) || (!caps.Empty() && !stamped.WorkerMatches(worker.GetStatus())) {
 		slog.ErrorContext(ctx, "crashing actor because previously assigned worker is not eligible anymore")
 		// The crash releases the worker, e.g. one whose pool the actor's
 		// worker_selector no longer matches after the failed attempt.
@@ -470,7 +475,7 @@ func (w *ActorWorkflow) assignWorkerAttempt(ctx context.Context, actorRef resour
 	}()
 
 	constraints := schedulingConstraints(actor, actorTemplate)
-	snapRuntime := constraints.SnapshotRuntime
+	snapRuntime := constraints.RuntimeRequirement()
 	class = constraints.SandboxClass
 
 	placement, err := w.scheduler.Schedule(ctx, constraints)
@@ -508,7 +513,7 @@ func (w *ActorWorkflow) assignWorkerAttempt(ctx context.Context, actorRef resour
 			return nil, nil, detachTime, err
 		}
 		constraints = schedulingConstraints(actor, actorTemplate)
-		snapRuntime = constraints.SnapshotRuntime
+		snapRuntime = constraints.RuntimeRequirement()
 	}
 
 	assignment := &ateapi.ActorAssignment{
@@ -669,11 +674,29 @@ func schedulingConstraints(actor *ateapi.Actor, tmpl *ateapi.ActorTemplate) sche
 		preferredNode = actor.GetStatus().GetAssignedNode()
 	}
 	required := requiredSnapshotRuntime(snap, tmpl)
+	requiredCaps := slices.Clone(snap.GetCapabilities().GetRequired())
+	// A memory snapshot taken in a user namespace requires
+	// UserNamespacesCapability. A resume that does not restore memory, such as
+	// one under a replaced template, needs it only if the template asks for it.
+	if required == nil {
+		requiredCaps = slices.DeleteFunc(requiredCaps, func(c string) bool { return c == resources.UserNamespacesCapability })
+	}
+	if tmpl.HostUsers != nil && !*tmpl.HostUsers {
+		requiredCaps = append(requiredCaps, resources.UserNamespacesCapability)
+	}
+	if slices.ContainsFunc(tmpl.GetContainers(), func(c *ateapi.Container) bool {
+		return c.GetSecurityContext().GetProcMount() == ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED
+	}) {
+		requiredCaps = append(requiredCaps, resources.UnmaskedProcCapability)
+	}
+	if slices.ContainsFunc(tmpl.GetContainers(), func(c *ateapi.Container) bool { return len(c.GetDevices()) > 0 }) {
+		requiredCaps = append(requiredCaps, resources.ContainerDevicesCapability)
+	}
 	c := scheduling.Constraints{
 		SandboxClass:         snap.GetSandboxRuntime().GetSandboxClass(),
 		SnapshotRuntime:      hardware.NewRequirement(required),
 		MinFidelity:          ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
-		RequiredCapabilities: scheduling.NewCapabilityRequirement(snap.GetCapabilities().GetRequired()),
+		RequiredCapabilities: scheduling.NewCapabilityRequirement(requiredCaps),
 		ActorSelector:        labels.SelectorFromSet(labels.Set(actor.GetWorkerSelector().GetMatchLabels())),
 		PreferredNode:        preferredNode,
 		Limits:               tmpl.GetResources().GetLimits(),

@@ -150,6 +150,67 @@ func TestBuild_JoinsTheActorNetNS(t *testing.T) {
 	}
 }
 
+// A container in the actor's user namespace gets a cgroup mount marked
+// read-only in its spec on both runtimes. On microVM it also gets a new user
+// namespace, with the same mapping for users and groups. On gVisor it gets
+// none: runsc would apply it to its host-side processes only, and the actor
+// would then see its rootfs owned by the overflow ID.
+func TestUserNamespace(t *testing.T) {
+	hasUserNS := func(spec *specs.Spec) bool {
+		return slices.ContainsFunc(spec.Linux.Namespaces, func(ns specs.LinuxNamespace) bool { return ns.Type == specs.UserNamespace })
+	}
+	hasCgroupMount := func(spec *specs.Spec) bool {
+		return slices.ContainsFunc(spec.Mounts, func(m specs.Mount) bool {
+			return m.Destination == "/sys/fs/cgroup" && m.Type == "cgroup" && slices.Contains(m.Options, "ro")
+		})
+	}
+	ctr := &ateworkerpb.Container{Name: "app", ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/app"}}}
+
+	for _, tc := range []struct {
+		name          string
+		userNamespace bool
+		shape         func(*specs.Spec) error
+		wantUserNS    bool
+	}{
+		{name: "microVM", shape: func(s *specs.Spec) error {
+			return ShapeMicroVM(s, MicroVMOptions{ActorDirs: parityActorDirs, ContainerName: "app"})
+		}},
+		{name: "microVM user namespace", userNamespace: true, wantUserNS: true, shape: func(s *specs.Spec) error {
+			return ShapeMicroVM(s, MicroVMOptions{ActorDirs: parityActorDirs, ContainerName: "app", UserNamespace: true})
+		}},
+		{name: "gVisor", shape: func(s *specs.Spec) error {
+			ShapeGVisor(s, GVisorOptions{ActorUID: testActorUID, ActorDirs: parityActorDirs, ContainerName: "app"})
+			return nil
+		}},
+		{name: "gVisor user namespace", userNamespace: true, shape: func(s *specs.Spec) error {
+			ShapeGVisor(s, GVisorOptions{ActorUID: testActorUID, ActorDirs: parityActorDirs, ContainerName: "app"})
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := Build(Options{Container: ctr, UserNamespace: tc.userNamespace})
+			if err := tc.shape(spec); err != nil {
+				t.Fatalf("shaping the spec: %v", err)
+			}
+			if got := hasCgroupMount(spec); got != tc.userNamespace {
+				t.Errorf("read-only cgroup mount = %v, want %v; mounts %v", got, tc.userNamespace, spec.Mounts)
+			}
+			// The namespace entry and the mappings are checked apart: the
+			// mappings alone leave the container in the guest's namespace.
+			if got := hasUserNS(spec); got != tc.wantUserNS {
+				t.Errorf("user namespace entry = %v, want %v; namespaces %v", got, tc.wantUserNS, spec.Linux.Namespaces)
+			}
+			if got := len(spec.Linux.UIDMappings) > 0; got != tc.wantUserNS {
+				t.Errorf("uid mappings %v, want some = %v", spec.Linux.UIDMappings, tc.wantUserNS)
+			}
+			// TestVirtiofsdArgs_UserNamespace checks what the mapping shows.
+			if !reflect.DeepEqual(spec.Linux.GIDMappings, spec.Linux.UIDMappings) {
+				t.Errorf("gid mappings %v, want the uid mappings %v", spec.Linux.GIDMappings, spec.Linux.UIDMappings)
+			}
+		})
+	}
+}
+
 // The resolved set lands in bounding, effective and permitted only.
 func TestBuild_Capabilities(t *testing.T) {
 	want := []string{"CAP_CHOWN", "CAP_KILL"}

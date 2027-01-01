@@ -2540,7 +2540,7 @@ func (s *filledUpScheduler) HasRoom(worker *ateapi.Worker, _ scheduling.Constrai
 // placementOf is the Placement the real Schedule returns when it picks worker
 // under c.
 func placementOf(worker *ateapi.Worker, c scheduling.Constraints) scheduling.Placement {
-	_, fidelity := c.SnapshotRuntime.BestRuntime(worker.GetStatus())
+	_, fidelity := c.RuntimeRequirement().BestRuntime(worker.GetStatus())
 	booking, _ := scheduling.Booking(worker, c)
 	return scheduling.Placement{Worker: worker, Fidelity: fidelity, Booking: booking}
 }
@@ -3405,6 +3405,73 @@ func TestValidateAssignedWorker_RuntimeFallback(t *testing.T) {
 			t.Errorf("crash message = %q, want %q", got, want)
 		}
 	})
+
+	t.Run("checks the capabilities of the runtime the assignment records", func(t *testing.T) {
+		amd64A := testRuntime("amd64", "bundle-a")
+		amd64B := testRuntime("amd64", "bundle-b")
+		for _, tt := range []struct {
+			name      string
+			recorded  *ateapi.ActorSandboxRuntime
+			wantCrash bool
+		}{
+			{name: "crashes the actor when that runtime lacks a capability the default has", recorded: amd64A, wantCrash: true},
+			{name: "accepts the capable default a relaxed assignment records", recorded: amd64B},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx := context.Background()
+				st := newTestPersistence(t)
+				// The default has the capability. The runtime that restores the
+				// snapshot's memory does not.
+				wkr := newRuntimeWorker("pod-1", "node-1", amd64B, amd64A)
+				wkr.Status.SandboxClasses[0].DefaultRuntime.Capabilities = &ateapi.WorkerCapabilities{Supported: []string{"cap-a-v1"}}
+				if _, err := st.CreateWorker(ctx, wkr); err != nil {
+					t.Fatalf("CreateWorker: %v", err)
+				}
+				snap := durableMemorySnapshot(t, amd64A)
+				snap.Capabilities = &ateapi.SnapshotCapabilities{Required: []string{"cap-a-v1"}}
+				actorRef := resources.ActorRef{Atespace: "team-a", Name: "id1"}
+				storetest.MustCreateActor(t, ctx, st, &ateapi.Actor{
+					Metadata:      &ateapi.ResourceMetadata{Atespace: "team-a", Name: "id1"},
+					ActorTemplate: &ateapi.ObjectRef{Atespace: "team-a", Name: "tmpl"},
+					Status: &ateapi.ActorStatus{
+						State:                  ateapi.ActorState_ACTOR_STATE_RESUMING,
+						AssignedNode:           "node-1",
+						LastAssignedGeneration: 1,
+						Snapshots:              []*ateapi.Snapshot{snap},
+						WorkerAssignment: &ateapi.WorkerAssignment{
+							Worker:          &ateapi.ObjectRef{Name: testWorkerUID("pod-1")},
+							WorkerNamespace: "worker-ns",
+							WorkerPool:      "pool",
+							WorkerPod:       "pod-1",
+							WorkerPodUid:    testWorkerUID("pod-1"),
+							NodeName:        "node-1",
+							SandboxRuntime:  tt.recorded,
+						},
+					},
+				})
+				resumingActor := mustReadActor(t, ctx, st, actorRef)
+				seedAssignment(t, st, testWorkerUID("pod-1"), &ateapi.ActorAssignment{
+					Actor:    &ateapi.ObjectRef{Atespace: "team-a", Name: "id1"},
+					ActorUid: resumingActor.GetMetadata().GetUid(),
+				})
+
+				w := &ActorWorkflow{gates: testGates, store: st, scheduler: scheduling.New(nil)}
+				_, err := w.validateAssignedWorker(ctx, actorRef, resumingActor, &ateapi.ActorTemplate{})
+				if !tt.wantCrash {
+					if err != nil {
+						t.Fatalf("validateAssignedWorker: %v", err)
+					}
+					return
+				}
+				if got := apierror.Code(err); got != codes.Aborted {
+					t.Fatalf("validateAssignedWorker() = %v, want Aborted", err)
+				}
+				if got := mustReadActor(t, ctx, st, actorRef).GetStatus().GetState(); got != ateapi.ActorState_ACTOR_STATE_CRASHED {
+					t.Errorf("state = %v, want CRASHED", got)
+				}
+			})
+		}
+	})
 }
 
 // TestRequiredSnapshotRuntime pins which snapshot a resume takes its sandbox
@@ -3992,14 +4059,19 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 	amd64A := testRuntime("amd64", "bundle-a")
 	amd64B := testRuntime("amd64", "bundle-b")
 
-	setWorkerCaps := func(t *testing.T, st store.Interface, w *ateapi.Worker, caps ...string) *ateapi.Worker {
+	// setWorkerCaps declares classCaps on the worker's sandbox class and
+	// defaultCaps on its default runtime alone.
+	setWorkerCaps := func(t *testing.T, st store.Interface, w *ateapi.Worker, classCaps, defaultCaps []string) *ateapi.Worker {
 		t.Helper()
 		updated, err := st.UpdateWorker(context.Background(), w.GetMetadata().GetName(), store.PreconditionFrom(w), func(toUpdate *ateapi.Worker) error {
-			if len(caps) == 0 {
-				toUpdate.Status.SandboxClasses[0].DeclaredCapabilities = nil
-				return nil
+			c := toUpdate.Status.SandboxClasses[0]
+			c.DeclaredCapabilities = nil
+			if len(classCaps) > 0 {
+				c.DeclaredCapabilities = &ateapi.WorkerCapabilities{Supported: classCaps}
 			}
-			toUpdate.Status.SandboxClasses[0].DeclaredCapabilities = &ateapi.WorkerCapabilities{Supported: caps}
+			if len(defaultCaps) > 0 {
+				c.DefaultRuntime.Capabilities = &ateapi.WorkerCapabilities{Supported: defaultCaps}
+			}
 			return nil
 		})
 		if err != nil {
@@ -4014,9 +4086,13 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 		snapTmplUID  string
 		tmplUID      string
 		workerRT     *ateapi.ActorSandboxRuntime
+		restorable   []*ateapi.ActorSandboxRuntime
 		workerCaps   []string
+		defaultCaps  []string
 		wantAssigned bool
 		wantOutcome  string
+		// wantRuntime, when set, is the runtime the assignment records.
+		wantRuntime *ateapi.ActorSandboxRuntime
 	}{
 		{
 			name:         "matches runtime and required capabilities",
@@ -4037,6 +4113,18 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 			workerCaps:   []string{"cap-a-v1"},
 			wantAssigned: true,
 			wantOutcome:  ateattr.SchedulerOutcomeAssigned,
+		},
+		{
+			name:         "relaxes runtime when the runtime that restores memory lacks a capability",
+			fidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+			snapTmplUID:  "tmpl-1",
+			tmplUID:      "tmpl-1",
+			workerRT:     amd64B,
+			restorable:   []*ateapi.ActorSandboxRuntime{amd64A},
+			defaultCaps:  []string{"cap-a-v1"},
+			wantAssigned: true,
+			wantOutcome:  ateattr.SchedulerOutcomeAssigned,
+			wantRuntime:  amd64B,
 		},
 		{
 			name:         "rejects worker lacking required capabilities",
@@ -4085,8 +4173,8 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 			ctx := context.Background()
 			st := newTestPersistence(t)
 			actorRef := resources.ActorRef{Atespace: "team-a", Name: "id1"}
-			wkr := seedRuntimeWorker(t, ctx, st, "pod-1", "node-1", tt.workerRT)
-			wkr = setWorkerCaps(t, st, wkr, tt.workerCaps...)
+			wkr := seedRuntimeWorker(t, ctx, st, "pod-1", "node-1", tt.workerRT, tt.restorable...)
+			wkr = setWorkerCaps(t, st, wkr, tt.workerCaps, tt.defaultCaps)
 
 			snap := newDurableSnapshot(
 				1,
@@ -4110,7 +4198,7 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 				instruments: instruments,
 			}
 
-			_, assigned, _, err := wf.assignWorkerAttempt(ctx, actorRef, actor, tmpl, store.Precondition{})
+			stored, assigned, _, err := wf.assignWorkerAttempt(ctx, actorRef, actor, tmpl, store.Precondition{})
 			_, outcomes := assignmentObservations(t, reader)
 			if !slices.Equal(outcomes, []string{tt.wantOutcome}) {
 				t.Errorf("outcomes = %v, want [%s]", outcomes, tt.wantOutcome)
@@ -4121,6 +4209,9 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 				}
 				if assigned.GetWorkerPod() != "pod-1" {
 					t.Errorf("assigned pod = %q, want pod-1", assigned.GetWorkerPod())
+				}
+				if tt.wantRuntime != nil {
+					assertAssignedRuntime(t, stored, tt.wantRuntime)
 				}
 				return
 			}
@@ -4160,6 +4251,95 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 	})
 }
 
+// An actor whose template sets host_users: false runs only on a worker that
+// declares support for the field, whether it cold-boots or restores. Its snapshot's own requirements apply when the
+// resume restores memory. A resume under a replaced template restores volumes
+// only, so it drops the snapshot's UserNamespacesCapability and keeps the rest.
+func TestSchedulingConstraints_UserNamespaces(t *testing.T) {
+	const token = resources.UserNamespacesCapability
+	for _, tt := range []struct {
+		name      string
+		hostUsers *bool
+		snapCaps  []string
+		// replaced captures the snapshot under another template, so the
+		// resume restores volumes only.
+		replaced bool
+		// unmasked gives the template's container an unmasked /proc.
+		unmasked  bool
+		supported []string
+		want      bool
+	}{
+		{name: "host users on a worker without the capability", want: true},
+		{name: "host_users true on a worker without the capability", hostUsers: proto.Bool(true), want: true},
+		{name: "user namespace on a worker without the capability", hostUsers: proto.Bool(false), want: false},
+		{name: "user namespace on a capable worker", hostUsers: proto.Bool(false), supported: []string{token}, want: true},
+		{name: "restore keeps the snapshot's requirement", hostUsers: proto.Bool(false), snapCaps: []string{"cap-a-v1"}, supported: []string{token}, want: false},
+		{name: "restore on a worker with both", hostUsers: proto.Bool(false), snapCaps: []string{"cap-a-v1"}, supported: []string{"cap-a-v1", token}, want: true},
+		{name: "replaced template drops the snapshot's user namespace requirement", hostUsers: proto.Bool(true), snapCaps: []string{token}, replaced: true, want: true},
+		{name: "replaced template on a worker with the snapshot's other requirements", hostUsers: proto.Bool(true), snapCaps: []string{"cap-a-v1", token}, replaced: true, supported: []string{"cap-a-v1"}, want: true},
+		{name: "replaced template still needs the snapshot's other requirements", hostUsers: proto.Bool(true), snapCaps: []string{"cap-a-v1", token}, replaced: true, want: false},
+		{name: "unreplaced template keeps the snapshot's requirement", hostUsers: proto.Bool(true), snapCaps: []string{token}, want: false},
+		{name: "unmasked /proc on a worker with user namespaces only", hostUsers: proto.Bool(false), unmasked: true, supported: []string{token}, want: false},
+		{name: "unmasked /proc on a worker with both", hostUsers: proto.Bool(false), unmasked: true, supported: []string{token, resources.UnmaskedProcCapability}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			actor := &ateapi.Actor{Status: &ateapi.ActorStatus{}}
+			if tt.snapCaps != nil {
+				snap := durableMemorySnapshot(t, testSandboxRuntime())
+				snap.Capabilities = &ateapi.SnapshotCapabilities{Required: tt.snapCaps}
+				snap.ActorTemplateUid = "tmpl-uid"
+				if tt.replaced {
+					snap.ActorTemplateUid = "old-tmpl-uid"
+				}
+				actor.Status.Snapshots = []*ateapi.Snapshot{snap}
+			}
+			tmpl := &ateapi.ActorTemplate{Metadata: &ateapi.ResourceMetadata{Uid: "tmpl-uid"}, HostUsers: tt.hostUsers, Containers: []*ateapi.Container{{Name: "main"}}}
+			if tt.unmasked {
+				tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED}
+			}
+			c := schedulingConstraints(actor, tmpl)
+			if got := c.RequiredCapabilities.SatisfiedBy(tt.supported); got != tt.want {
+				t.Errorf("requirement satisfied by %v = %v, want %v", tt.supported, got, tt.want)
+			}
+		})
+	}
+}
+
 type staticFleet []*ateapi.Worker
 
 func (f staticFleet) Workers() ([]*ateapi.Worker, error) { return f, nil }
+
+// An actor whose template gives a container devices runs only on a worker
+// that declares support for the field, whether it cold-boots or restores, and
+// keeps its snapshot's own requirements.
+func TestSchedulingConstraints_ContainerDevices(t *testing.T) {
+	const token = resources.ContainerDevicesCapability
+	for _, tt := range []struct {
+		name      string
+		devices   []string
+		snapCaps  []string
+		supported []string
+		want      bool
+	}{
+		{name: "no devices on a worker without the capability", want: true},
+		{name: "devices on a worker without the capability", devices: []string{"/dev/fuse"}, want: false},
+		{name: "devices on a capable worker", devices: []string{"/dev/fuse"}, supported: []string{token}, want: true},
+		{name: "restore keeps the snapshot's requirement", devices: []string{"/dev/fuse"}, snapCaps: []string{"cap-a-v1"}, supported: []string{token}, want: false},
+		{name: "restore on a worker with both", devices: []string{"/dev/fuse"}, snapCaps: []string{"cap-a-v1"}, supported: []string{"cap-a-v1", token}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			actor := &ateapi.Actor{Status: &ateapi.ActorStatus{}}
+			if tt.snapCaps != nil {
+				snap := durableMemorySnapshot(t, testSandboxRuntime())
+				snap.Capabilities = &ateapi.SnapshotCapabilities{Required: tt.snapCaps}
+				snap.ActorTemplateUid = "tmpl-uid"
+				actor.Status.Snapshots = []*ateapi.Snapshot{snap}
+			}
+			tmpl := &ateapi.ActorTemplate{Metadata: &ateapi.ResourceMetadata{Uid: "tmpl-uid"}, Containers: []*ateapi.Container{{Name: "main"}, {Name: "side", Devices: tt.devices}}}
+			c := schedulingConstraints(actor, tmpl)
+			if got := c.RequiredCapabilities.SatisfiedBy(tt.supported); got != tt.want {
+				t.Errorf("requirement satisfied by %v = %v, want %v", tt.supported, got, tt.want)
+			}
+		})
+	}
+}

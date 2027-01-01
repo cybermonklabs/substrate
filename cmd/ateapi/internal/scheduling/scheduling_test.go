@@ -618,6 +618,7 @@ func TestSchedule(t *testing.T) {
 func TestSchedule_RequiredCapabilities(t *testing.T) {
 	amd64A := sandboxRuntime("gvisor", "amd64", "bundle-a")
 	amd64B := sandboxRuntime("gvisor", "amd64", "bundle-b")
+	amd64C := sandboxRuntime("gvisor", "amd64", "bundle-c")
 	reqCaps := NewCapabilityRequirement([]string{"erofs-v1", "block-v2"})
 
 	tests := []struct {
@@ -625,6 +626,8 @@ func TestSchedule_RequiredCapabilities(t *testing.T) {
 		fleet          fleet
 		constraints    Constraints
 		wantPod        string
+		wantFidelity   ateapi.SnapshotFidelity
+		wantRuntime    *ateapi.ActorSandboxRuntime
 		wantDoesNotFit bool
 	}{
 		{
@@ -652,7 +655,83 @@ func TestSchedule_RequiredCapabilities(t *testing.T) {
 				MinFidelity:          ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
 				RequiredCapabilities: reqCaps,
 			},
-			wantPod: "w-capable-other-rt",
+			wantPod:      "w-capable-other-rt",
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+		},
+		{
+			name: "memory restore counts the capabilities of the runtime that restores it",
+			fleet: fleet{
+				worker("w-restorable-capable", "gvisor", "node-a", nil, withRuntimes(amd64B, amd64A), withRuntimeCapabilities(1, "erofs-v1", "block-v2")),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				SnapshotRuntime:      hardware.NewRequirement(amd64A),
+				RequiredCapabilities: reqCaps,
+			},
+			wantPod: "w-restorable-capable",
+		},
+		{
+			name: "memory restore ignores the capabilities of the default runtime",
+			fleet: fleet{
+				worker("w-default-capable", "gvisor", "node-a", nil, withRuntimes(amd64B, amd64A), withRuntimeCapabilities(0, "erofs-v1", "block-v2")),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				SnapshotRuntime:      hardware.NewRequirement(amd64A),
+				RequiredCapabilities: reqCaps,
+			},
+		},
+		{
+			name: "falls back to ROOTFS on the default runtime when the runtime that restores memory lacks a capability",
+			fleet: fleet{
+				worker("w-default-capable", "gvisor", "node-a", nil, withRuntimes(amd64B, amd64A), withRuntimeCapabilities(0, "erofs-v1", "block-v2")),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				SnapshotRuntime:      hardware.NewRequirement(amd64A),
+				MinFidelity:          ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+				RequiredCapabilities: reqCaps,
+			},
+			wantPod:      "w-default-capable",
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+			wantRuntime:  amd64B,
+		},
+		{
+			name: "memory restore skips matching runtimes that lack a capability",
+			fleet: fleet{
+				worker("w-last-capable", "gvisor", "node-a", nil, withRuntimes(amd64B, amd64A, amd64C), withRuntimeCapabilities(2, "erofs-v1", "block-v2")),
+			},
+			constraints: Constraints{
+				SandboxClass: "gvisor",
+				// Without a bundle hash, every runtime of the worker matches.
+				SnapshotRuntime:      hardware.NewRequirement(sandboxRuntime("gvisor", "amd64")),
+				RequiredCapabilities: reqCaps,
+			},
+			wantPod:     "w-last-capable",
+			wantRuntime: amd64C,
+		},
+		{
+			name: "no ROOTFS fallback when the default runtime lacks a capability too",
+			fleet: fleet{
+				worker("w-none-capable", "gvisor", "node-a", nil, withRuntimes(amd64B, amd64A), withCapabilities("erofs-v1")),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				SnapshotRuntime:      hardware.NewRequirement(amd64A),
+				MinFidelity:          ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+				RequiredCapabilities: reqCaps,
+			},
+		},
+		{
+			name: "cold boot counts only the capabilities of the default runtime",
+			fleet: fleet{
+				worker("w-restorable-capable", "gvisor", "node-a", nil, withRuntimes(amd64B, amd64A), withRuntimeCapabilities(1, "erofs-v1", "block-v2")),
+				worker("w-default-capable", "gvisor", "node-b", nil, withRuntimes(amd64B, amd64A), withRuntimeCapabilities(0, "erofs-v1", "block-v2")),
+			},
+			constraints: Constraints{
+				RequiredCapabilities: reqCaps,
+			},
+			wantPod: "w-default-capable",
 		},
 		{
 			name: "returns ErrNoCapacity when non-draining worker lacks required capabilities",
@@ -733,6 +812,19 @@ func TestSchedule_RequiredCapabilities(t *testing.T) {
 				}
 				if got.Worker.GetWorkerPod() != tc.wantPod {
 					t.Fatalf("Schedule() = %q, want %q", got.Worker.GetWorkerPod(), tc.wantPod)
+				}
+				wantFidelity := tc.wantFidelity
+				if wantFidelity == ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
+					wantFidelity = ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
+				}
+				if got.Fidelity != wantFidelity {
+					t.Errorf("Schedule() fidelity = %v, want %v", got.Fidelity, wantFidelity)
+				}
+				// The assignment records this runtime, and the actor runs under it.
+				if tc.wantRuntime != nil {
+					if rt := tc.constraints.RuntimeRequirement().RuntimeFor(got.Worker.GetStatus()); !proto.Equal(rt, tc.wantRuntime) {
+						t.Errorf("RuntimeFor() = %v, want %v", rt, tc.wantRuntime)
+					}
 				}
 				return
 			}
@@ -1037,6 +1129,19 @@ func withCapabilities(caps ...string) func(*ateapi.Worker) {
 	}
 }
 
+// withRuntimeCapabilities gives the worker's runtime i caps: 0 is the
+// default, then the restorable runtimes in order.
+func withRuntimeCapabilities(i int, caps ...string) func(*ateapi.Worker) {
+	return func(w *ateapi.Worker) {
+		c := w.Status.SandboxClasses[0]
+		rt := c.GetDefaultRuntime()
+		if i > 0 {
+			rt = c.GetRestorableRuntimes()[i-1]
+		}
+		rt.Capabilities = &ateapi.WorkerCapabilities{Supported: caps}
+	}
+}
+
 // The two questions are separate because a caller re-validating a worker that
 // already holds the actor must not be told the placement is illegal just
 // because the actor it is asking about filled the worker up.
@@ -1132,7 +1237,8 @@ func TestBooking(t *testing.T) {
 	current, old := sandboxRuntime("microvm", "amd64", "new"), sandboxRuntime("microvm", "amd64", "old")
 	w := worker("w", "", "node-a", nil,
 		withRuntimes(current, old),
-		withOverhead(&ateapi.RuntimeOverhead{MemoryBytes: 4 << 20, MemoryBytesPerGib: 8 << 20}, &ateapi.RuntimeOverhead{MemoryBytes: 16 << 20}))
+		withOverhead(&ateapi.RuntimeOverhead{MemoryBytes: 4 << 20, MemoryBytesPerGib: 8 << 20}, &ateapi.RuntimeOverhead{MemoryBytes: 16 << 20}),
+		withRuntimeCapabilities(0, "block-v2"))
 	for _, tc := range []struct {
 		name        string
 		constraints Constraints
@@ -1154,6 +1260,11 @@ func TestBooking(t *testing.T) {
 		{
 			name:        "a relaxed restore nothing matches books the default runtime's",
 			constraints: Constraints{Limits: limits, SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("microvm", "amd64", "gone")), MinFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS},
+			want:        gib/2 + 4<<20 + 4<<20,
+		},
+		{
+			name:        "a relaxed restore books the default runtime's when only the default has the required capabilities",
+			constraints: Constraints{Limits: limits, SnapshotRuntime: hardware.NewRequirement(old), MinFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, RequiredCapabilities: NewCapabilityRequirement([]string{"block-v2"})},
 			want:        gib/2 + 4<<20 + 4<<20,
 		},
 	} {

@@ -38,7 +38,7 @@ func TestActorEgressPolicy(t *testing.T) {
 	_, err := persistence.CreateActor(t.Context(), &ateapi.Actor{
 		Metadata: &ateapi.ResourceMetadata{Atespace: testAtespace, Name: "egress-actor"},
 		Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_RUNNING},
-	})
+	}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

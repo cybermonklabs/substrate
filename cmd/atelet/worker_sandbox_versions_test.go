@@ -15,8 +15,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -35,6 +37,7 @@ import (
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/cmd/atelet/internal/filecache"
 	"go.ate.dev/substrate/internal/hardware"
+	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/sandboxruntimes"
 )
 
@@ -406,6 +409,13 @@ func TestPlanAndBuildMicroVM(t *testing.T) {
 			},
 		},
 	}
+	// The default version's guest lists a capability. The file carries it on
+	// that runtime only.
+	cfg.Spec.Versions[1].Capabilities = []string{"user-namespaces-v1"}
+	withDefaultCaps := func(f *sandboxruntimes.File) *sandboxruntimes.File {
+		f.SandboxClasses[0].DefaultRuntime.Capabilities = []string{"user-namespaces-v1"}
+		return f
+	}
 	wantMicroVM := func(sha string) sandboxruntimes.Attributes {
 		rec := &sandboxAssetsRecord{Assets: map[string]assetEntry{"kernel": {SHA256: sha}}}
 		return sandboxruntimes.Attributes{
@@ -459,14 +469,14 @@ func TestPlanAndBuildMicroVM(t *testing.T) {
 	if !errors.Is(err, errIncomplete) || errors.Is(err, errPermanent) {
 		t.Fatalf("planAndBuild() on restorable asset fetch failure = %v, want errIncomplete", err)
 	}
-	if diff := cmp.Diff(classFile(atev1.SandboxClassMicroVM, wantMicroVM("sha-v2")), partial); diff != "" {
+	if diff := cmp.Diff(withDefaultCaps(classFile(atev1.SandboxClassMicroVM, wantMicroVM("sha-v2"))), partial); diff != "" {
 		t.Errorf("planAndBuild() partial file mismatch (-want +got):\n%s", diff)
 	}
 
 	// Once a restorable version's assets are verified, the check is memoized
 	// by bundle hash alongside the host CPU identity probe.
 	failSHA = ""
-	want := classFile(atev1.SandboxClassMicroVM, wantMicroVM("sha-v2"), wantMicroVM("sha-v1"))
+	want := withDefaultCaps(classFile(atev1.SandboxClassMicroVM, wantMicroVM("sha-v2"), wantMicroVM("sha-v1")))
 	got, err := planAndBuild(s, workerPod("pod-a", "microvm-pool"))
 	if err != nil {
 		t.Fatalf("planAndBuild(pod-a) error = %v", err)
@@ -1188,4 +1198,62 @@ func TestSyncPodAdvertisesWhatItWrote(t *testing.T) {
 			t.Error("the runtime left out of the partial file does not resolve; it must, before the retry writes it")
 		}
 	})
+}
+
+// previousRuntime and previousFile are the sandbox runtimes file schema of
+// the previous release, whose workers reject fields they do not know.
+type previousRuntime struct {
+	Version map[string]string `json:"version"`
+}
+
+type previousFile struct {
+	SandboxClasses []struct {
+		SandboxClass       string            `json:"sandboxClass"`
+		DefaultRuntime     previousRuntime   `json:"defaultRuntime"`
+		RestorableRuntimes []previousRuntime `json:"restorableRuntimes,omitempty"`
+	} `json:"sandboxClasses"`
+}
+
+// A worker of the previous release reads nodepath.SandboxRuntimesFileName with
+// the decoder of that release. The runtimes' capabilities go only into the
+// file the pod's worker reads.
+func TestWriteKeepsPreviousRuntimesFile(t *testing.T) {
+	s := newTestSyncer(t)
+	const uid = "pod-a"
+	if err := os.MkdirAll(s.podDir(uid), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := classFile(atev1.SandboxClassMicroVM,
+		sandboxruntimes.Attributes{hardware.AttrSandboxBundleHash: "sha-v2"},
+		sandboxruntimes.Attributes{hardware.AttrSandboxBundleHash: "sha-v1"})
+	want.SandboxClasses[0].DefaultRuntime.Capabilities = []string{"user-namespaces-v1"}
+	want.SandboxClasses[0].RestorableRuntimes[0].Capabilities = []string{"user-namespaces-v1"}
+	if err := s.write(context.Background(), uid, "config", want); err != nil {
+		t.Fatalf("write() = %v", err)
+	}
+
+	got, err := sandboxruntimes.Read(s.runtimesFile(uid))
+	if err != nil {
+		t.Fatalf("reading the worker's file: %v", err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("worker's file mismatch (-want +got):\n%s", diff)
+	}
+
+	data, err := os.ReadFile(filepath.Join(s.podDir(uid), nodepath.SandboxRuntimesFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The previous release's sandboxruntimes.Read.
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var prev previousFile
+	if err := dec.Decode(&prev); err != nil {
+		t.Fatalf("decoding %s as the previous release does: %v", nodepath.SandboxRuntimesFileName, err)
+	}
+	if len(prev.SandboxClasses) != 1 || len(prev.SandboxClasses[0].RestorableRuntimes) != 1 ||
+		prev.SandboxClasses[0].DefaultRuntime.Version[hardware.AttrSandboxBundleHash] != "sha-v2" ||
+		prev.SandboxClasses[0].RestorableRuntimes[0].Version[hardware.AttrSandboxBundleHash] != "sha-v1" {
+		t.Errorf("previous release's file = %+v, want the default sha-v2 and the restorable sha-v1", prev)
+	}
 }
