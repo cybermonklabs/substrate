@@ -17,10 +17,14 @@
 package kata
 
 import (
+	"os"
 	"slices"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/third_party/kata/agentpb"
+	"google.golang.org/protobuf/testing/protocmp"
 )
 
 // The agent applies cgroup limits from the spec it is sent, so anything this
@@ -185,6 +189,22 @@ func TestSpecToAgentPB_ForwardsProcessUser(t *testing.T) {
 	u := got.GetProcess().GetUser()
 	if u == nil || u.UID != 65532 || u.GID != 65534 || !slices.Equal(u.AdditionalGids, []uint32{44}) {
 		t.Fatalf("Process.User = %v, want 65532:65534 +44", u)
+	}
+}
+
+// The agent creates the device nodes from the spec it is sent; dropped, the
+// container would run without its devices.
+func TestSpecToAgentPB_ForwardsDevices(t *testing.T) {
+	// Arbitrary values, distinct per field, so a dropped or swapped field
+	// shows.
+	mode := os.FileMode(0o640)
+	uid, gid := uint32(1000), uint32(1001)
+	got := SpecToAgentPB(&specs.Spec{Linux: &specs.Linux{
+		Devices: []specs.LinuxDevice{{Path: "/dev/x", Type: "c", Major: 3, Minor: 4, FileMode: &mode, UID: &uid, GID: &gid}},
+	}})
+	want := []*agentpb.LinuxDevice{{Path: "/dev/x", Type: "c", Major: 3, Minor: 4, FileMode: 0o640, UID: 1000, GID: 1001}}
+	if diff := cmp.Diff(want, got.GetLinux().GetDevices(), protocmp.Transform()); diff != "" {
+		t.Errorf("Devices mismatch (-want +got):\n%s", diff)
 	}
 }
 

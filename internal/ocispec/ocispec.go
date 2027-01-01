@@ -29,6 +29,7 @@ import (
 	"go.ate.dev/substrate/internal/imagecache"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/resources"
 )
 
 // specFile is the OCI spec file name within a bundle.
@@ -75,6 +76,19 @@ func ociResources(r *ateworkerpb.ResourceRequirements) *specs.LinuxResources {
 		quota := max(m*cpuQuotaPeriodUS/1000, cpuQuotaMinUS)
 		period := uint64(cpuQuotaPeriodUS)
 		out.CPU = &specs.LinuxCPU{Quota: &quota, Period: &period}
+	}
+	return out
+}
+
+// linuxDevices returns the OCI device entries for paths. The RPC edge
+// (ateworkervalidation) admits only resources.AllowedDevicePaths.
+func linuxDevices(paths []string) []specs.LinuxDevice {
+	var out []specs.LinuxDevice
+	for _, p := range paths {
+		d, _ := resources.AllowedDevice(p)
+		mode := os.FileMode(0o666)
+		var root uint32
+		out = append(out, specs.LinuxDevice{Path: p, Type: "c", Major: d.Major, Minor: d.Minor, FileMode: &mode, UID: &root, GID: &root})
 	}
 	return out
 }
@@ -158,6 +172,7 @@ func Build(o Options) *specs.Spec {
 		Linux: &specs.Linux{
 			Namespaces: namespaces(o.ActorUID),
 			Resources:  ociResources(containerSpec.GetResources()),
+			Devices:    linuxDevices(containerSpec.GetDevices()),
 		},
 	}
 
