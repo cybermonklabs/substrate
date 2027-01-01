@@ -16,7 +16,7 @@
 # ateapi.ActorTemplate documents, created through the ate API by
 # e2e.DeploySubstrateFixture. They need the UserNamespaces preview gate.
 
-# A user namespace.
+# A user namespace and an unmasked /proc.
 metadata:
   atespace: ate-e2e${FIXTURE_SUFFIX}
   name: userns
@@ -33,6 +33,7 @@ containers:
   securityContext:
     capabilities:
       add: ["SETFCAP"]
+    procMount: PROC_MOUNT_TYPE_UNMASKED
   volumeMounts:
   - name: data
     mountPath: /data
@@ -51,8 +52,8 @@ resources:
 
 ---
 
-# The same probe without it, so the suite can tell what the field
-# changed.
+# The same probe with neither, so the suite can tell what the
+# fields changed.
 metadata:
   atespace: ate-e2e${FIXTURE_SUFFIX}
   name: userns-default

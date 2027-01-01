@@ -945,6 +945,24 @@ message SecurityContext {
   // +k8s:listType=set
   // +k8s:eachVal=+k8s:minimum=0
   repeated int32 supplemental_groups = 4;
+
+  // proc_mount is the template's `proc_mount`.
+  //
+  // +k8s:optional
+  // +k8s:minimum=0
+  // +k8s:maximum=2 # keep this in sync with the ProcMountType enum
+  ProcMountType proc_mount = 5;
+}
+
+// ProcMountType mirrors the public ateapi enum: which paths of `/proc` and
+// `/sys` the runtime masks or makes read-only.
+enum ProcMountType {
+  // Not set. Means PROC_MOUNT_TYPE_DEFAULT.
+  PROC_MOUNT_TYPE_UNSPECIFIED = 0;
+  // The runtime's default masked and read-only paths.
+  PROC_MOUNT_TYPE_DEFAULT = 1;
+  // No masked or read-only paths.
+  PROC_MOUNT_TYPE_UNMASKED = 2;
 }
 
 // Capabilities adjusts a container's Linux capabilities relative to the default

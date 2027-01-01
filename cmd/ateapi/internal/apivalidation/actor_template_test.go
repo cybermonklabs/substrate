@@ -266,6 +266,35 @@ func TestValidateCreateActorTemplateRequest(t *testing.T) {
 			tmpl.HostUsers = proto.Bool(false)
 		})},
 		nil,
+	}, {
+		// As in Kubernetes, a container may unmask /proc only when the
+		// template runs its containers in a user namespace.
+		"unmasked proc, host_users false",
+		&ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
+			tmpl.HostUsers = proto.Bool(false)
+			tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED}
+		})},
+		nil,
+	}, {
+		"default proc, host_users false",
+		&ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
+			tmpl.HostUsers = proto.Bool(false)
+			tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_DEFAULT}
+		})},
+		nil,
+	}, {
+		"unmasked proc, host_users true",
+		&ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
+			tmpl.HostUsers = proto.Bool(true)
+			tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED}
+		})},
+		field.ErrorList{field.Invalid(field.NewPath("actor_template", "containers").Index(0).Child("security_context", "proc_mount"), nil, "")},
+	}, {
+		"unmasked proc, host_users unset",
+		&ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
+			tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED}
+		})},
+		field.ErrorList{field.Invalid(field.NewPath("actor_template", "containers").Index(0).Child("security_context", "proc_mount"), nil, "")},
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -373,6 +402,11 @@ func userNamespacesForbidden(tmpl *ateapi.ActorTemplate) field.ErrorList {
 	var errs field.ErrorList
 	if tmpl != nil && tmpl.HostUsers != nil {
 		errs = append(errs, field.Forbidden(field.NewPath("actor_template", "host_users"), ""))
+	}
+	for i, c := range tmpl.GetContainers() {
+		if c.GetSecurityContext().GetProcMount() != ateapi.ProcMountType_PROC_MOUNT_TYPE_UNSPECIFIED {
+			errs = append(errs, field.Forbidden(field.NewPath("actor_template", "containers").Index(i).Child("security_context", "proc_mount"), ""))
+		}
 	}
 	return errs
 }
@@ -1112,6 +1146,27 @@ func TestValidateActorTemplate(t *testing.T) {
 		mutate:          func(tmpl *ateapi.ActorTemplate) { tmpl.HostUsers = proto.Bool(false) },
 		want:            field.ErrorList{field.Forbidden(field.NewPath("host_users"), "")},
 		wantWithPreview: map[string]field.ErrorList{"UserNamespaces": nil},
+	}, {
+		name: "proc_mount",
+		mutate: func(tmpl *ateapi.ActorTemplate) {
+			tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_DEFAULT}
+		},
+		want:            field.ErrorList{field.Forbidden(field.NewPath("containers").Index(0).Child("security_context", "proc_mount"), "")},
+		wantWithPreview: map[string]field.ErrorList{"UserNamespaces": nil},
+	}, {
+		name: "proc_mount out of range",
+		mutate: func(tmpl *ateapi.ActorTemplate) {
+			tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: 3}
+		},
+		want:            field.ErrorList{field.Forbidden(field.NewPath("containers").Index(0).Child("security_context", "proc_mount"), "")},
+		wantWithPreview: map[string]field.ErrorList{"UserNamespaces": {field.Invalid(field.NewPath("containers").Index(0).Child("security_context", "proc_mount"), nil, "").WithOrigin("maximum")}},
+	}, {
+		name: "proc_mount negative",
+		mutate: func(tmpl *ateapi.ActorTemplate) {
+			tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: -1}
+		},
+		want:            field.ErrorList{field.Forbidden(field.NewPath("containers").Index(0).Child("security_context", "proc_mount"), "")},
+		wantWithPreview: map[string]field.ErrorList{"UserNamespaces": {field.Invalid(field.NewPath("containers").Index(0).Child("security_context", "proc_mount"), nil, "").WithOrigin("minimum")}},
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

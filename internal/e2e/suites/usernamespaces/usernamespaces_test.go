@@ -27,6 +27,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 
@@ -57,8 +60,9 @@ const (
 // volumeFile is a file the userns actor writes on its durable volume "data".
 const volumeFile = "/data/owned"
 
-// TestUserNamespaces runs an actor with hostUsers: false beside one without,
-// and checks inside the sandbox what the field changed, before and after a suspend and resume. It also checks the
+// TestUserNamespaces runs an actor with hostUsers: false and an unmasked
+// /proc beside one with neither, and checks inside the sandbox what the
+// fields changed, before and after a suspend and resume. It also checks the
 // file owners the node records, the snapshot's required capabilities and
 // which workers declare user namespaces.
 //
@@ -77,7 +81,7 @@ func TestUserNamespaces(t *testing.T) {
 	ctx := context.Background()
 	clients := e2e.GetClients()
 
-	atespace, _ := e2e.DeploySubstrateFixture(t, ctx, clients, e2e.SubstrateFixtureManifests{
+	atespace, created := e2e.DeploySubstrateFixture(t, ctx, clients, e2e.SubstrateFixtureManifests{
 		Pool:     "internal/e2e/fixtures/usernamespaces/usernamespaces.yaml.tmpl",
 		Template: "internal/e2e/fixtures/usernamespaces/usernamespaces-templates.yaml.tmpl",
 	}, "usernamespaces", nil, e2e.WithGoldenSnapshotDisabled()) // a golden snapshot needs a worker that can run the template
@@ -88,6 +92,24 @@ func TestUserNamespaces(t *testing.T) {
 	// Its worker starts while the actors run. The declared capabilities
 	// subtest checks it.
 	createFlippedPool(t, ctx, clients, atespace, config)
+
+	t.Run("unmasked /proc needs hostUsers false", func(t *testing.T) {
+		i := slices.IndexFunc(created, func(tmpl *ateapi.ActorTemplate) bool { return tmpl.GetMetadata().GetName() == usernsTemplate })
+		if i < 0 {
+			t.Fatalf("fixture has no template %q", usernsTemplate)
+		}
+		tmpl := proto.Clone(created[i]).(*ateapi.ActorTemplate)
+		tmpl.Metadata = &ateapi.ResourceMetadata{Atespace: atespace, Name: "userns-host-users"}
+		tmpl.Status = nil
+		tmpl.HostUsers = nil
+		_, err := clients.SubstrateAPI.CreateActorTemplate(ctx, &ateapi.CreateActorTemplateRequest{ActorTemplate: tmpl})
+		if err == nil {
+			_, _ = clients.SubstrateAPI.DeleteActorTemplate(ctx, &ateapi.DeleteActorTemplateRequest{ActorTemplate: &ateapi.ObjectRef{Atespace: atespace, Name: tmpl.GetMetadata().GetName()}})
+		}
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "proc_mount") {
+			t.Errorf("CreateActorTemplate with PROC_MOUNT_TYPE_UNMASKED and host_users unset: %v, want InvalidArgument on proc_mount", err)
+		}
+	})
 
 	// A microVM worker declares user namespaces for its default runtime when
 	// the default version of its pool's SandboxConfig lists them. A gVisor
@@ -142,7 +164,7 @@ func TestUserNamespaces(t *testing.T) {
 }
 
 // checkUserNamespace compares the userns actor with the control actor, which
-// runs the same probe without hostUsers: false.
+// runs the same probe without the fields.
 func checkUserNamespace(t *testing.T, control, userns *probe) {
 	t.Helper()
 
@@ -199,6 +221,17 @@ func checkUserNamespace(t *testing.T, control, userns *probe) {
 	}
 	if got := cgroupMounts(t, control); len(got) != 0 {
 		t.Errorf("control actor has cgroup mounts %v, want none", got)
+	}
+
+	// gVisor's procfs has no /proc/interrupts and runsc applies no masks. On
+	// microVM the control actor's /proc/interrupts reads empty under its mask.
+	if e2e.IsMicroVM() {
+		if got := userns.get(t, "/readfile", "/proc/interrupts"); got["error"] != "" || got["content"] == "" {
+			t.Errorf("reading /proc/interrupts in the userns actor: content %q, error %q; want the kernel's interrupts", got["content"], got["error"])
+		}
+		if got := control.get(t, "/readfile", "/proc/interrupts"); got["error"] != "" || got["content"] != "" {
+			t.Errorf("reading /proc/interrupts in the control actor: content %q, error %q; want empty", got["content"], got["error"])
+		}
 	}
 }
 

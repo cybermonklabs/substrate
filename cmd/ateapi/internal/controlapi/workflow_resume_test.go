@@ -4263,7 +4263,9 @@ func TestSchedulingConstraints_UserNamespaces(t *testing.T) {
 		snapCaps  []string
 		// replaced captures the snapshot under another template, so the
 		// resume restores volumes only.
-		replaced  bool
+		replaced bool
+		// unmasked gives the template's container an unmasked /proc.
+		unmasked  bool
 		supported []string
 		want      bool
 	}{
@@ -4277,6 +4279,8 @@ func TestSchedulingConstraints_UserNamespaces(t *testing.T) {
 		{name: "replaced template on a worker with the snapshot's other requirements", hostUsers: proto.Bool(true), snapCaps: []string{"cap-a-v1", token}, replaced: true, supported: []string{"cap-a-v1"}, want: true},
 		{name: "replaced template still needs the snapshot's other requirements", hostUsers: proto.Bool(true), snapCaps: []string{"cap-a-v1", token}, replaced: true, want: false},
 		{name: "unreplaced template keeps the snapshot's requirement", hostUsers: proto.Bool(true), snapCaps: []string{token}, want: false},
+		{name: "unmasked /proc on a worker with user namespaces only", hostUsers: proto.Bool(false), unmasked: true, supported: []string{token}, want: false},
+		{name: "unmasked /proc on a worker with both", hostUsers: proto.Bool(false), unmasked: true, supported: []string{token, resources.UnmaskedProcCapability}, want: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			actor := &ateapi.Actor{Status: &ateapi.ActorStatus{}}
@@ -4290,6 +4294,9 @@ func TestSchedulingConstraints_UserNamespaces(t *testing.T) {
 				actor.Status.Snapshots = []*ateapi.Snapshot{snap}
 			}
 			tmpl := &ateapi.ActorTemplate{Metadata: &ateapi.ResourceMetadata{Uid: "tmpl-uid"}, HostUsers: tt.hostUsers, Containers: []*ateapi.Container{{Name: "main"}}}
+			if tt.unmasked {
+				tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED}
+			}
 			c := schedulingConstraints(actor, tmpl)
 			if got := c.RequiredCapabilities.SatisfiedBy(tt.supported); got != tt.want {
 				t.Errorf("requirement satisfied by %v = %v, want %v", tt.supported, got, tt.want)

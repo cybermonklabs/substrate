@@ -2321,6 +2321,7 @@ func (s *Atelet) prepareOCIBundles(
 				Resources:    toAteworkerResources(ctr.GetResources()),
 				User:         user,
 				Cwd:          cwd,
+				UnmaskedProc: ctr.GetSecurityContext().GetProcMount() == ateletpb.ProcMountType_PROC_MOUNT_TYPE_UNMASKED,
 			}
 			return nil
 		})

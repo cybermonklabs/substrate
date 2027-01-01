@@ -66,7 +66,9 @@ func ValidateCustom_CreateActorTemplateRequest_ActorTemplate(_ context.Context, 
 	for _, vol := range value.GetVolumes() {
 		declared[vol.GetName()] = true
 	}
+	userNamespace := value.HostUsers != nil && !*value.HostUsers
 	for i, ctr := range value.GetContainers() {
+		ctrPath := fldPath.Child("containers").Index(i)
 		for j, mount := range ctr.GetVolumeMounts() {
 			name := mount.GetName()
 			if name == "" {
@@ -74,9 +76,17 @@ func ValidateCustom_CreateActorTemplateRequest_ActorTemplate(_ context.Context, 
 			}
 			if !declared[name] {
 				errs = append(errs, field.Invalid(
-					fldPath.Child("containers").Index(i).Child("volume_mounts").Index(j).Child("name"),
+					ctrPath.Child("volume_mounts").Index(j).Child("name"),
 					name, "must reference a volume declared in the template"))
 			}
+		}
+		// Kubernetes admits procMount: Unmasked only with hostUsers: false.
+		// Without a user namespace, root in the container could write the
+		// sandbox kernel's settings, such as /proc/sys/kernel/core_pattern.
+		if ctr.GetSecurityContext().GetProcMount() == ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED && !userNamespace {
+			errs = append(errs, field.Invalid(
+				ctrPath.Child("security_context", "proc_mount"),
+				ctr.GetSecurityContext().GetProcMount().String(), "`host_users` must be false to use `PROC_MOUNT_TYPE_UNMASKED`"))
 		}
 	}
 	return errs
