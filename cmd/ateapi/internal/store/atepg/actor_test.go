@@ -33,7 +33,7 @@ func TestUpdateActor_ConcurrentWriteReturnsConflict(t *testing.T) {
 		Metadata:      &ateapi.ResourceMetadata{Atespace: "team-a", Name: "actor-a"},
 		ActorTemplate: &ateapi.ObjectRef{Atespace: "default", Name: "template-a"},
 		Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("CreateActor failed: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestCreateActor_MissingAtespace_FailedPrecondition(t *testing.T) {
 		ActorTemplate: &ateapi.ObjectRef{Atespace: "ns1", Name: "tmpl1"},
 		Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
 	}
-	if _, err := s.CreateActor(ctx, actor); !errors.Is(err, store.ErrFailedPrecondition) {
+	if _, err := s.CreateActor(ctx, actor, ""); !errors.Is(err, store.ErrFailedPrecondition) {
 		t.Errorf("CreateActor with missing atespace = %v, want ErrFailedPrecondition", err)
 	}
 }
@@ -110,7 +110,7 @@ func TestListActors_CrossScopePageToken(t *testing.T) {
 		t.Fatalf("CreateAtespace(team-b) failed: %v", err)
 	}
 	for _, name := range []string{"a1", "a2"} {
-		if _, err := s.CreateActor(ctx, &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Name: name, Atespace: "team-a"}, Status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED}}); err != nil {
+		if _, err := s.CreateActor(ctx, &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Name: name, Atespace: "team-a"}, Status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED}}, ""); err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
 	}
@@ -151,7 +151,7 @@ func TestUpdateActor_DiscardsMetadataEdits(t *testing.T) {
 			created, err := s.CreateActor(t.Context(), &ateapi.Actor{
 				Metadata: &ateapi.ResourceMetadata{Atespace: ref.Atespace, Name: ref.Name},
 				Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
-			})
+			}, "")
 			if err != nil {
 				t.Fatalf("CreateActor failed: %v", err)
 			}

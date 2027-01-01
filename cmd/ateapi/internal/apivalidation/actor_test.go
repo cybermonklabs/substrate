@@ -153,6 +153,18 @@ func TestValidateCreateActorRequest(t *testing.T) {
 		"invalid actor.source_tag.name",
 		validReq(validActor(withSourceTag("as", "invalid value"))),
 		field.ErrorList{field.Invalid(field.NewPath("actor", "source_tag", "name"), nil, "").WithOrigin("format=k8s-short-name")},
+	}, {
+		"valid options.request_id",
+		validReq(validActor(), func(r *ateapi.CreateActorRequest) {
+			r.Options = &ateapi.CreateOptions{RequestId: "5f0c2a8e-3b1d-4e7a-9c64-2d8b1f0e7a35"}
+		}),
+		nil,
+	}, {
+		"invalid options.request_id",
+		validReq(validActor(), func(r *ateapi.CreateActorRequest) {
+			r.Options = &ateapi.CreateOptions{RequestId: "not-a-uuid"}
+		}),
+		field.ErrorList{field.Invalid(field.NewPath("options", "request_id"), nil, "").WithOrigin("format=k8s-uuid")},
 	}}
 	gates := preview.NewForTest(t)
 	for _, tt := range tests {

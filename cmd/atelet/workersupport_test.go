@@ -357,6 +357,21 @@ func TestSetWorkerSandboxRuntimes(t *testing.T) {
 			return want
 		}(),
 	}, {
+		name: "forwards runtime capabilities",
+		req: func() *ateletpb.SetWorkerSandboxRuntimesRequest {
+			classes := reqClasses(reqCompat("d547"))
+			classes[0].DefaultRuntime.Capabilities = &ateletpb.WorkerCapabilities{Supported: []string{"cap-a-v1"}}
+			classes[0].RestorableRuntimes[0].Capabilities = &ateletpb.WorkerCapabilities{Supported: []string{"cap-b-v1"}}
+			return &ateletpb.SetWorkerSandboxRuntimesRequest{Epoch: 3, SandboxClasses: classes}
+		}(),
+		wantForwarded: func() []*ateapi.SetWorkerSandboxRuntimesRequest {
+			want := forwarded(wantCompat("d547"))
+			c := want[0].GetSandboxClasses()[0]
+			c.DefaultRuntime.Capabilities = &ateapi.WorkerCapabilities{Supported: []string{"cap-a-v1"}}
+			c.RestorableRuntimes[0].Capabilities = &ateapi.WorkerCapabilities{Supported: []string{"cap-b-v1"}}
+			return want
+		}(),
+	}, {
 		name: "collapses empty capabilities submessage to nil when forwarding",
 		req: func() *ateletpb.SetWorkerSandboxRuntimesRequest {
 			classes := reqClasses()

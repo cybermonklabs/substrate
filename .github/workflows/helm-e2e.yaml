@@ -181,7 +181,9 @@ jobs:
         E2E_SANDBOX_CLASS: ${{ matrix.sandbox == 'microvm' && 'microvm' || '' }}
         E2E_PARALLELISM: 8
         E2E_JUNIT_FILE: ${{ github.workspace }}/_artifacts/helm-e2e.xml
-      run: hack/run-e2e-kind.sh -args --no-color --preview="${ATE_PREVIEW}"
+      # The stock Kata guest cannot create a container in a user namespace, so
+      # the default SandboxConfig does not list user-namespaces-v1.
+      run: hack/run-e2e-kind.sh -args --no-color --preview="${ATE_PREVIEW}" --microvm-guest-user-namespaces=false
     - name: Require every run to have run tests
       if: always()
       run: go -C tools/junittool run . verify -manifest "${ARTIFACTS}/expected-junit.txt"

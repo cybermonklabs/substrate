@@ -21,10 +21,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 
+	"github.com/opencontainers/runtime-spec/specs-go"
+	"go.ate.dev/substrate/internal/ocispec"
+	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/roottest"
 	"golang.org/x/sys/unix"
 )
@@ -114,6 +118,121 @@ func TestVirtiofsdArgs(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// maxID is the largest user or group ID: (uid_t)-1 is not one.
+const maxID = 1<<32 - 2
+
+// idTranslation is one virtiofsd map:<guest base>:<host base>:<count>
+// translation, which maps the two ranges onto each other.
+type idTranslation struct{ guest, host, count uint64 }
+
+// toGuest returns the guest ID virtiofsd shows for hostID.
+func (tr idTranslation) toGuest(hostID uint64) (uint64, bool) {
+	if hostID < tr.host || hostID-tr.host >= tr.count {
+		return 0, false
+	}
+	return tr.guest + hostID - tr.host, true
+}
+
+// toContainer returns the ID a container in a user namespace with mappings
+// sees for guestID.
+func toContainer(mappings []specs.LinuxIDMapping, guestID uint64) (uint64, bool) {
+	for _, m := range mappings {
+		if guestID >= uint64(m.HostID) && guestID-uint64(m.HostID) < uint64(m.Size) {
+			return uint64(m.ContainerID) + guestID - uint64(m.HostID), true
+		}
+	}
+	return 0, false
+}
+
+// translations parses the --translate-uid and --translate-gid arguments.
+func translations(t *testing.T, args []string) map[string]idTranslation {
+	t.Helper()
+	out := map[string]idTranslation{}
+	for i, a := range args {
+		flag, value, inline := strings.Cut(a, "=")
+		if flag != "--translate-uid" && flag != "--translate-gid" {
+			continue
+		}
+		if !inline {
+			if i+1 >= len(args) {
+				t.Fatalf("%s has no value in %v", flag, args)
+			}
+			value = args[i+1]
+		}
+		f := strings.Split(value, ":")
+		if len(f) != 4 || f[0] != "map" {
+			t.Fatalf("%s %s, want map:<guest base>:<host base>:<count>", flag, value)
+		}
+		var n [3]uint64
+		for j := range n {
+			v, err := strconv.ParseUint(f[j+1], 10, 32)
+			if err != nil {
+				t.Fatalf("%s %s: %v", flag, value, err)
+			}
+			n[j] = v
+		}
+		if _, dup := out[flag]; dup {
+			t.Fatalf("%s given twice in %v", flag, args)
+		}
+		out[flag] = idTranslation{guest: n[0], host: n[1], count: n[2]}
+	}
+	return out
+}
+
+// virtiofsd's translation and the user namespace mapping of ShapeMicroVM
+// compose to the identity: a file the host records as owned by n shows as n
+// in the container, for the IDs rootless tools use up to the top of the
+// range. The guest's own IDs, root's among them, stay outside the container's
+// namespace. Without a user namespace, virtiofsd translates nothing.
+func TestVirtiofsdArgs_UserNamespace(t *testing.T) {
+	if got := translations(t, virtiofsdArgs(VirtiofsdOptions{})); len(got) != 0 {
+		t.Errorf("translations without a user namespace = %v, want none", got)
+	}
+	spec := ocispec.Build(ocispec.Options{Container: &ateworkerpb.Container{Name: "app", ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/app"}}}, UserNamespace: true})
+	if err := ocispec.ShapeMicroVM(spec, ocispec.MicroVMOptions{ActorDirs: &ateworkerpb.ActorDirs{}, ContainerName: "app", UserNamespace: true}); err != nil {
+		t.Fatal(err)
+	}
+	got := translations(t, virtiofsdArgs(VirtiofsdOptions{UserNamespace: true}))
+	for flag, mappings := range map[string][]specs.LinuxIDMapping{"--translate-uid": spec.Linux.UIDMappings, "--translate-gid": spec.Linux.GIDMappings} {
+		t.Run(flag, func(t *testing.T) {
+			tr, ok := got[flag]
+			if !ok {
+				t.Fatalf("no %s among %v", flag, got)
+			}
+			if tr.count == 0 || tr.guest+tr.count-1 > maxID || tr.host+tr.count-1 > maxID {
+				t.Errorf("translation %+v leaves the ID range 0 to %d", tr, uint64(maxID))
+			}
+			if len(mappings) == 0 {
+				t.Fatal("ShapeMicroVM gave no mapping")
+			}
+			for _, m := range mappings {
+				if m.Size == 0 || uint64(m.HostID)+uint64(m.Size)-1 > maxID || uint64(m.ContainerID)+uint64(m.Size)-1 > maxID {
+					t.Errorf("mapping %+v leaves the ID range 0 to %d", m, uint64(maxID))
+				}
+			}
+			for _, hostID := range []uint64{0, 1000, 100000, 165535, tr.host + tr.count - 1} {
+				guestID, ok := tr.toGuest(hostID)
+				if !ok {
+					t.Errorf("host ID %d: virtiofsd does not translate it (%+v)", hostID, tr)
+					continue
+				}
+				if ctrID, ok := toContainer(mappings, guestID); !ok || ctrID != hostID {
+					t.Errorf("host ID %d is guest ID %d, which the container sees as %d (mapped %v), want %d", hostID, guestID, ctrID, ok, hostID)
+				}
+			}
+			outside := []uint64{0}
+			if tr.guest > 0 {
+				outside = append(outside, tr.guest-1)
+			}
+			for _, guestID := range outside {
+				if ctrID, ok := toContainer(mappings, guestID); ok {
+					t.Errorf("guest ID %d is container ID %d, want it outside the container's namespace", guestID, ctrID)
+				}
+			}
+		})
 	}
 }
 

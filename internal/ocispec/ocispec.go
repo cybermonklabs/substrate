@@ -29,6 +29,7 @@ import (
 	"go.ate.dev/substrate/internal/imagecache"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/resources"
 )
 
 // specFile is the OCI spec file name within a bundle.
@@ -46,6 +47,30 @@ type Options struct {
 	ActorDirs *ateworkerpb.ActorDirs
 	// Container carries the process and its volume mounts.
 	Container *ateworkerpb.Container
+	// UserNamespace runs the container in the actor's user namespace: the
+	// template sets host_users false. Build adds what a nested container
+	// runtime needs; ShapeMicroVM adds the namespace itself. On gVisor the
+	// Sentry is already the actor's own kernel, and its containers keep the
+	// Sentry's IDs: runsc applies an OCI user namespace only to its host-side
+	// processes, not inside the sandbox.
+	UserNamespace bool
+}
+
+// A microVM actor's user namespace maps container IDs 0 to
+// UserNamespaceSize-1 to the guest kernel's IDs from UserNamespaceHostID up.
+// The guest's own IDs below UserNamespaceHostID, root's among them, stay
+// outside it. The size is the largest multiple of 65536 that fits, as the
+// kubelet sizes its pod ranges, so subordinate ID ranges such as 100000:65536
+// fit inside.
+const (
+	UserNamespaceHostID = 65536
+	UserNamespaceSize   = 65534 * 65536
+)
+
+// userNamespaceMappings returns the actor's user namespace mapping, the same
+// for user and group IDs.
+func userNamespaceMappings() []specs.LinuxIDMapping {
+	return []specs.LinuxIDMapping{{ContainerID: 0, HostID: UserNamespaceHostID, Size: UserNamespaceSize}}
 }
 
 const (
@@ -75,6 +100,19 @@ func ociResources(r *ateworkerpb.ResourceRequirements) *specs.LinuxResources {
 		quota := max(m*cpuQuotaPeriodUS/1000, cpuQuotaMinUS)
 		period := uint64(cpuQuotaPeriodUS)
 		out.CPU = &specs.LinuxCPU{Quota: &quota, Period: &period}
+	}
+	return out
+}
+
+// linuxDevices returns the OCI device entries for paths. The RPC edge
+// (ateworkervalidation) admits only resources.AllowedDevicePaths.
+func linuxDevices(paths []string) []specs.LinuxDevice {
+	var out []specs.LinuxDevice
+	for _, p := range paths {
+		d, _ := resources.AllowedDevice(p)
+		mode := os.FileMode(0o666)
+		var root uint32
+		out = append(out, specs.LinuxDevice{Path: p, Type: "c", Major: d.Major, Minor: d.Minor, FileMode: &mode, UID: &root, GID: &root})
 	}
 	return out
 }
@@ -158,7 +196,15 @@ func Build(o Options) *specs.Spec {
 		Linux: &specs.Linux{
 			Namespaces: namespaces(o.ActorUID),
 			Resources:  ociResources(containerSpec.GetResources()),
+			Devices:    linuxDevices(containerSpec.GetDevices()),
 		},
+	}
+	if o.UserNamespace {
+		// Like containerd's CRI plugin, give the container a read-only cgroup
+		// mount: a container runtime nested in it, such as rootless Docker's
+		// runc, refuses to start containers without one. runsc mounts the
+		// Sentry's own cgroup controllers under it and leaves them writable.
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup", Source: "cgroup", Options: []string{"nosuid", "noexec", "nodev", "relatime", "ro"}})
 	}
 
 	// Mount order across volume kinds does not matter: the API rejects mounts
