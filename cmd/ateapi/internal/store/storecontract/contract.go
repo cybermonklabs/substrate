@@ -357,7 +357,7 @@ func runEgressPolicyContractTests(t *testing.T, setup func(t *testing.T) store.I
 		actor, err := s.CreateActor(ctx, &ateapi.Actor{
 			Metadata: &ateapi.ResourceMetadata{Atespace: testAtespace, Name: "session-1"},
 			Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_RUNNING},
-		})
+		}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -421,7 +421,7 @@ func runEgressPolicyContractTests(t *testing.T, setup func(t *testing.T) store.I
 		ctx := context.Background()
 		mustCreateAtespace(t, s, testAtespace)
 		actorRef := resources.ActorRef{Atespace: testAtespace, Name: "session-1"}
-		if _, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, actorRef.Name)); err != nil {
+		if _, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, actorRef.Name), ""); err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
 		create := func() *ateapi.EgressPolicy {
@@ -490,7 +490,7 @@ func runEgressPolicyContractTests(t *testing.T, setup func(t *testing.T) store.I
 		actor, err := s.CreateActor(ctx, &ateapi.Actor{
 			Metadata: &ateapi.ResourceMetadata{Atespace: testAtespace, Name: actorRef.Name},
 			Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_DELETING},
-		})
+		}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -506,7 +506,7 @@ func runEgressPolicyContractTests(t *testing.T, setup func(t *testing.T) store.I
 		replacement, err := s.CreateActor(ctx, &ateapi.Actor{
 			Metadata: &ateapi.ResourceMetadata{Atespace: testAtespace, Name: actorRef.Name},
 			Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_RUNNING},
-		})
+		}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -606,7 +606,7 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 			Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
 		}
 
-		created, err := s.CreateActor(ctx, actor)
+		created, err := s.CreateActor(ctx, actor, "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
@@ -651,11 +651,54 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 			Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
 		}
 
-		if _, err := s.CreateActor(ctx, actor); err != nil {
+		if _, err := s.CreateActor(ctx, actor, ""); err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
-		if _, err := s.CreateActor(ctx, actor); !errors.Is(err, store.ErrAlreadyExists) {
+		if _, err := s.CreateActor(ctx, actor, ""); !errors.Is(err, store.ErrAlreadyExists) {
 			t.Errorf("expected ErrAlreadyExists, got %v", err)
+		}
+	})
+
+	t.Run("CreateActor_RequestID", func(t *testing.T) {
+		s := setup(t)
+		ctx := context.Background()
+		mustCreateAtespace(t, s, testAtespace)
+		const requestID = "5f0c2a8e-3b1d-4e7a-9c64-2d8b1f0e7a35"
+
+		created, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, "session-1"), requestID)
+		if err != nil {
+			t.Fatalf("CreateActor failed: %v", err)
+		}
+		withoutID, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, "session-2"), "")
+		if err != nil {
+			t.Fatalf("CreateActor failed: %v", err)
+		}
+		got, err := s.GetActorByRequestID(ctx, resources.ActorRefFromActor(created), requestID)
+		if err != nil {
+			t.Fatalf("GetActorByRequestID failed: %v", err)
+		}
+		if diff := cmp.Diff(created, got, protocmp.Transform()); diff != "" {
+			t.Errorf("GetActorByRequestID returned another actor (-created +got):\n%s", diff)
+		}
+		if _, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, "session-1"), requestID); !errors.Is(err, store.ErrAlreadyExists) {
+			t.Errorf("CreateActor with the same request ID = %v, want ErrAlreadyExists", err)
+		}
+
+		for _, tc := range []struct {
+			name      string
+			actor     *ateapi.Actor
+			requestID string
+		}{
+			{"another request ID", created, "9a3e6c1f-8d2b-4f50-a7e4-6b1c0d9f2e84"},
+			{"no request ID", created, ""},
+			{"actor created without one", withoutID, requestID},
+			{"actor created without one, no request ID", withoutID, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := s.GetActorByRequestID(ctx, resources.ActorRefFromActor(tc.actor), tc.requestID); !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("GetActorByRequestID = %v, want ErrNotFound", err)
+				}
+			})
 		}
 	})
 
@@ -667,11 +710,11 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 
 		actor := newTestSuspendedActor(testAtespace, "session-1")
 		actor.Status.Snapshots[0].DurableSnapshot.Object.SnapshotUri = malformedURI
-		if _, err := s.CreateActor(ctx, actor); err == nil {
+		if _, err := s.CreateActor(ctx, actor, ""); err == nil {
 			t.Errorf("CreateActor with a malformed snapshot URI succeeded, want an error")
 		}
 
-		created, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, "session-2"))
+		created, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, "session-2"), "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
@@ -694,7 +737,7 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 			Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
 		}
 
-		created, err := s.CreateActor(ctx, actor)
+		created, err := s.CreateActor(ctx, actor, "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
@@ -750,7 +793,7 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 			Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
 		}
 
-		if _, err := s.CreateActor(ctx, actor); err != nil {
+		if _, err := s.CreateActor(ctx, actor, ""); err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
 
@@ -793,7 +836,7 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 			}
 		}
 
-		original, err := s.CreateActor(ctx, newActor())
+		original, err := s.CreateActor(ctx, newActor(), "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
@@ -808,7 +851,7 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 		if _, err := s.DeleteActor(ctx, actorRef, store.Precondition{}); err != nil {
 			t.Fatalf("DeleteActor failed: %v", err)
 		}
-		recreated, err := s.CreateActor(ctx, newActor())
+		recreated, err := s.CreateActor(ctx, newActor(), "")
 		if err != nil {
 			t.Fatalf("recreate CreateActor failed: %v", err)
 		}
@@ -844,7 +887,7 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 			Metadata:      &ateapi.ResourceMetadata{Name: "session-1", Atespace: testAtespace},
 			ActorTemplate: &ateapi.ObjectRef{Atespace: "default", Name: "test-template"},
 			Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
-		})
+		}, "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
@@ -875,7 +918,7 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 			Metadata:      &ateapi.ResourceMetadata{Name: "session-1", Atespace: testAtespace},
 			ActorTemplate: &ateapi.ObjectRef{Atespace: "default", Name: "test-template"},
 			Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
-		})
+		}, "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
@@ -919,10 +962,13 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 	t.Run("MarkActorForDeletion", func(t *testing.T) {
 		s := setup(t)
 		mustCreateAtespace(t, s, testAtespace)
+		createActor := func(ctx context.Context, actor *ateapi.Actor) (*ateapi.Actor, error) {
+			return s.CreateActor(ctx, actor, "")
+		}
 		testMarkForDeletion(t, markForDeletionCase[resources.ActorRef, *ateapi.Actor]{
 			ref:    resources.ActorRef{Atespace: testAtespace, Name: "session-1"},
 			input:  newTestSuspendedActor(testAtespace, "session-1"),
-			create: s.CreateActor,
+			create: createActor,
 			get:    s.GetActor,
 			update: s.UpdateActor,
 			mark:   s.MarkActorForDeletion,
@@ -955,7 +1001,7 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 					Metadata:      &ateapi.ResourceMetadata{Name: actorRef.Name, Atespace: testAtespace},
 					ActorTemplate: &ateapi.ObjectRef{Atespace: "default", Name: "test-template"},
 					Status:        &ateapi.ActorStatus{State: state},
-				}); err != nil {
+				}, ""); err != nil {
 					t.Fatalf("CreateActor failed: %v", err)
 				}
 
@@ -988,7 +1034,7 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 		mustCreateAtespace(t, s, testAtespace)
 		actorRef := resources.ActorRef{Atespace: testAtespace, Name: "session-1"}
 		create := func() *ateapi.Actor {
-			created, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, actorRef.Name))
+			created, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, actorRef.Name), "")
 			if err != nil {
 				t.Fatalf("CreateActor failed: %v", err)
 			}
@@ -1089,10 +1135,10 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 				}},
 			},
 		}
-		if _, err := s.CreateActor(ctx, actor1); err != nil {
+		if _, err := s.CreateActor(ctx, actor1, ""); err != nil {
 			t.Fatalf("failed to create actor1: %v", err)
 		}
-		if _, err := s.CreateActor(ctx, actor2); err != nil {
+		if _, err := s.CreateActor(ctx, actor2, ""); err != nil {
 			t.Fatalf("failed to create actor2: %v", err)
 		}
 
@@ -1120,7 +1166,7 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 				ActorTemplate: &ateapi.ObjectRef{Atespace: "ns1", Name: "tmpl1"},
 				Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
 			}
-			if _, err := s.CreateActor(ctx, actor); err != nil {
+			if _, err := s.CreateActor(ctx, actor, ""); err != nil {
 				t.Fatalf("failed to create actor %d: %v", i, err)
 			}
 		}
@@ -1165,7 +1211,7 @@ func runActorContractTests(t *testing.T, setup func(t *testing.T) store.Interfac
 			}
 		}
 		for _, a := range []*ateapi.Actor{mkActor("team-a", "a1"), mkActor("team-a", "a2"), mkActor("team-b", "b1")} {
-			if _, err := s.CreateActor(ctx, a); err != nil {
+			if _, err := s.CreateActor(ctx, a, ""); err != nil {
 				t.Fatalf("CreateActor(%s/%s) failed: %v", a.GetMetadata().GetAtespace(), a.GetMetadata().GetName(), err)
 			}
 		}
@@ -1417,7 +1463,7 @@ func runTagContractTests(t *testing.T, setup func(t *testing.T) store.Interface)
 	seedSuspendedActor := func(t *testing.T, s store.Interface, atespace, name string) *ateapi.Actor {
 		t.Helper()
 		mustCreateAtespace(t, s, atespace)
-		actor, err := s.CreateActor(context.Background(), newTestSuspendedActor(atespace, name))
+		actor, err := s.CreateActor(context.Background(), newTestSuspendedActor(atespace, name), "")
 		if err != nil {
 			t.Fatalf("CreateActor(%s/%s) failed: %v", atespace, name, err)
 		}
@@ -1506,7 +1552,7 @@ func runTagContractTests(t *testing.T, setup func(t *testing.T) store.Interface)
 		s := setup(t)
 		ctx := context.Background()
 		mustCreateAtespace(t, s, testAtespace)
-		actor, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, "actor-1"))
+		actor, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, "actor-1"), "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
@@ -1689,7 +1735,7 @@ func runTagContractTests(t *testing.T, setup func(t *testing.T) store.Interface)
 	t.Run("MarkTagForDeletion", func(t *testing.T) {
 		s := setup(t)
 		mustCreateAtespace(t, s, testAtespace)
-		actor, err := s.CreateActor(context.Background(), newTestSuspendedActor(testAtespace, "actor-1"))
+		actor, err := s.CreateActor(context.Background(), newTestSuspendedActor(testAtespace, "actor-1"), "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
@@ -2911,7 +2957,7 @@ func runWorkerAssignmentContractTests(t *testing.T, setup func(t *testing.T) sto
 			if _, err := s.CreateAtespace(ctx, newTestAtespace(testAtespace)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
 				t.Fatalf("CreateAtespace failed: %v", err)
 			}
-			actor, err = s.CreateActor(ctx, newTestSuspendedActor(testAtespace, ref.Name))
+			actor, err = s.CreateActor(ctx, newTestSuspendedActor(testAtespace, ref.Name), "")
 		}
 		if err != nil {
 			t.Fatalf("storing actor %s failed: %v", ref, err)
@@ -3982,7 +4028,7 @@ func runAtespaceContractTests(t *testing.T, setup func(t *testing.T) store.Inter
 
 		// Matching guards do not override the emptiness rule.
 		actorRef := resources.ActorRef{Atespace: "team-a", Name: "id1"}
-		if _, err := s.CreateActor(ctx, newTestSuspendedActor(actorRef.Atespace, actorRef.Name)); err != nil {
+		if _, err := s.CreateActor(ctx, newTestSuspendedActor(actorRef.Atespace, actorRef.Name), ""); err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
 		if err := del(store.Precondition{UID: uid, Version: version}); !errors.Is(err, store.ErrFailedPrecondition) {
@@ -4018,7 +4064,7 @@ func runAtespaceContractTests(t *testing.T, setup func(t *testing.T) store.Inter
 		if _, err := s.CreateAtespace(ctx, newTestAtespace("team-a")); err != nil {
 			t.Fatalf("CreateAtespace failed: %v", err)
 		}
-		if _, err := s.CreateActor(ctx, &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Name: "id1", Atespace: "team-a"}, Status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_DELETING}}); err != nil {
+		if _, err := s.CreateActor(ctx, &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Name: "id1", Atespace: "team-a"}, Status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_DELETING}}, ""); err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
 		if _, err := s.DeleteAtespace(ctx, "team-a", store.Precondition{}); !errors.Is(err, store.ErrFailedPrecondition) {
@@ -4036,7 +4082,7 @@ func runAtespaceContractTests(t *testing.T, setup func(t *testing.T) store.Inter
 		if _, err := s.CreateAtespace(ctx, newTestAtespace("team-a")); err != nil {
 			t.Fatalf("CreateAtespace failed: %v", err)
 		}
-		if _, err := s.CreateActor(ctx, &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Name: "id1", Atespace: "team-a"}, Status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_DELETING}}); err != nil {
+		if _, err := s.CreateActor(ctx, &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Name: "id1", Atespace: "team-a"}, Status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_DELETING}}, ""); err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
 		if _, err := s.DeleteAtespace(ctx, "team-a", store.Precondition{}); !errors.Is(err, store.ErrFailedPrecondition) {
@@ -4060,7 +4106,7 @@ func runAtespaceContractTests(t *testing.T, setup func(t *testing.T) store.Inter
 		if _, err := s.CreateAtespace(ctx, newTestAtespace("team-b")); err != nil {
 			t.Fatalf("CreateAtespace(team-b) failed: %v", err)
 		}
-		if _, err := s.CreateActor(ctx, &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Name: "id1", Atespace: "team-b"}, Status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED}}); err != nil {
+		if _, err := s.CreateActor(ctx, &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Name: "id1", Atespace: "team-b"}, Status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED}}, ""); err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
 
@@ -4529,7 +4575,7 @@ func runUnknownFieldContractTests(t *testing.T, setup func(t *testing.T) store.I
 			Metadata:      withUnknownField(&ateapi.ResourceMetadata{Atespace: testAtespace, Name: "actor-1"}),
 			ActorTemplate: withUnknownField(&ateapi.ObjectRef{Atespace: testAtespace, Name: "tmpl-1"}),
 			Status:        withUnknownField(&ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_DELETING}),
-		}))
+		}), "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
@@ -4570,7 +4616,7 @@ func runUnknownFieldContractTests(t *testing.T, setup func(t *testing.T) store.I
 		actor, err := s.CreateActor(ctx, &ateapi.Actor{
 			Metadata: &ateapi.ResourceMetadata{Atespace: testAtespace, Name: "actor-1"},
 			Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_RUNNING},
-		})
+		}, "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
@@ -4648,7 +4694,7 @@ func runUnknownFieldContractTests(t *testing.T, setup func(t *testing.T) store.I
 		s := setup(t)
 		ctx := context.Background()
 		mustCreateAtespace(t, s, testAtespace)
-		actor, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, "actor-1"))
+		actor, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, "actor-1"), "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}
@@ -4918,7 +4964,7 @@ func runUnknownFieldContractTests(t *testing.T, setup func(t *testing.T) store.I
 		if _, err := s.CreateWorker(ctx, worker); err != nil {
 			t.Fatalf("CreateWorker failed: %v", err)
 		}
-		actor, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, "actor-1"))
+		actor, err := s.CreateActor(ctx, newTestSuspendedActor(testAtespace, "actor-1"), "")
 		if err != nil {
 			t.Fatalf("CreateActor failed: %v", err)
 		}

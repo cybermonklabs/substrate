@@ -176,6 +176,13 @@ spec:
       - key: cloud.google.com/compute-class
         operator: Exists
         effect: NoSchedule
+      # GKE Sandbox taints its nodes with
+      # sandbox.gke.io/runtime=<gvisor|microvm>:NoSchedule and adds the
+      # matching toleration only to pods that use its RuntimeClass, which
+      # atelet does not.
+      - key: sandbox.gke.io/runtime
+        operator: Exists
+        effect: NoSchedule
       # The node object-store plugin moves external snapshots between this
       # node and object storage and fetches sandbox assets for atelet, over a
       # Unix socket in a pod-local emptyDir.
