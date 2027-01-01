@@ -275,6 +275,14 @@ message WorkloadSpec {
   // +k8s:listType=map
   // +k8s:listMapKey=name
   repeated Container containers = 1;
+
+  // user_namespace is the template's `host_users: false`. On microVM, each
+  // container runs in a user namespace of its own whose IDs map to the
+  // guest kernel's IDs from ocispec.UserNamespaceHostID up, and virtiofsd
+  // maps the owners of the files they see to match.
+  //
+  // +k8s:optional
+  bool user_namespace = 2;
 }
 
 // A container's mounts split into four typed lists. Each list's key keeps

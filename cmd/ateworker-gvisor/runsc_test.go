@@ -88,6 +88,39 @@ func TestWriteSpec(t *testing.T) {
 	}
 }
 
+// writeSpec gives a container in the actor's user namespace the read-only
+// cgroup mount a nested runtime needs.
+func TestWriteSpec_UserNamespace(t *testing.T) {
+	for _, userNamespace := range []bool{false, true} {
+		root := t.TempDir()
+		actorDirs := &ateworkerpb.ActorDirs{RootDir: root, OciBundleDir: filepath.Join(root, "bundles")}
+		r := &runsc{
+			actorUID:      "uid-a",
+			actorDirs:     actorDirs,
+			containers:    []*ateworkerpb.Container{{Name: "app", ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/app"}}}},
+			userNamespace: userNamespace,
+		}
+		if err := os.MkdirAll(ociBundlePath(actorDirs, "app"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.writeSpec("app"); err != nil {
+			t.Fatalf("writeSpec(app) = %v", err)
+		}
+		b, err := os.ReadFile(filepath.Join(ociBundlePath(actorDirs, "app"), "config.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var spec specs.Spec
+		if err := json.Unmarshal(b, &spec); err != nil {
+			t.Fatal(err)
+		}
+		cgroup := slices.ContainsFunc(spec.Mounts, func(m specs.Mount) bool { return m.Destination == "/sys/fs/cgroup" && m.Type == "cgroup" })
+		if cgroup != userNamespace {
+			t.Errorf("user namespace %v: cgroup mount = %v, want %v; mounts %v", userNamespace, cgroup, userNamespace, spec.Mounts)
+		}
+	}
+}
+
 func mustFlagStore(t *testing.T) *flagStore {
 	t.Helper()
 	cfgPath := filepath.Join(t.TempDir(), "flags.json")

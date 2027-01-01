@@ -43,8 +43,9 @@ type Constraints struct {
 	// SnapshotRuntime is the runtime of the snapshot the actor restores from,
 	// or the zero Requirement when it starts on a worker's default runtime.
 	// Prepared once per Schedule, since BestRuntime asks it of every
-	// candidate. It picks the worker runtime the actor runs under, and so the
-	// overhead it is booked with.
+	// candidate. With RequiredCapabilities (see RuntimeRequirement) it picks
+	// the worker runtime the actor runs under, and so the overhead it is
+	// booked with.
 	SnapshotRuntime hardware.Requirement
 
 	// MinFidelity is the lowest SnapshotFidelity a worker may restore
@@ -52,8 +53,9 @@ type Constraints struct {
 	// when unset.
 	MinFidelity ateapi.SnapshotFidelity
 
-	// RequiredCapabilities is the set of snapshot capabilities the worker's
-	// sandbox class must advertise. Unlike SnapshotRuntime it is never relaxed.
+	// RequiredCapabilities is the set of snapshot capabilities the runtime
+	// the actor runs under must have, on it or on its sandbox class. Unlike
+	// SnapshotRuntime it is never relaxed.
 	RequiredCapabilities CapabilityRequirement
 
 	// TemplateSelector and ActorSelector must both match the worker's labels.
@@ -80,6 +82,14 @@ func (c Constraints) effectiveMinFidelity() ateapi.SnapshotFidelity {
 	return c.MinFidelity
 }
 
+// RuntimeRequirement is SnapshotRuntime limited to the worker runtimes that
+// have RequiredCapabilities. A runtime that lacks one neither restores the
+// snapshot's memory nor cold-boots the actor, so the next runtime in order
+// does. Schedule and the runtime an assignment records both come from it.
+func (c Constraints) RuntimeRequirement() hardware.Requirement {
+	return c.SnapshotRuntime.Where(c.RequiredCapabilities.RuntimeMatches)
+}
+
 // ErrNoCapacity is returned by Schedule when no worker that meets the
 // constraints has room. The cause can be full workers, or no worker that meets
 // the constraints at all.
@@ -94,10 +104,10 @@ var ErrDoesNotFit = fmt.Errorf("%w: the actor exceeds the capacity of every such
 // what the actor books there.
 type Placement struct {
 	Worker *ateapi.Worker
-	// Fidelity is the highest SnapshotFidelity Worker satisfies SnapshotRuntime
-	// at, or SNAPSHOT_FIDELITY_MEMORY when SnapshotRuntime is the zero
-	// Requirement (it measures runtime compatibility, not the snapshot's own
-	// fidelity).
+	// Fidelity is the highest SnapshotFidelity Worker satisfies
+	// RuntimeRequirement at, or SNAPSHOT_FIDELITY_MEMORY when SnapshotRuntime
+	// is the zero Requirement (it measures runtime compatibility, not the
+	// snapshot's own fidelity).
 	Fidelity ateapi.SnapshotFidelity
 	// Booking is the actor's limits plus the overhead of the runtime it runs
 	// under on Worker.
@@ -230,6 +240,7 @@ func filter(buf []int32, workers []*ateapi.Worker, constraints Constraints) ([]i
 func scan(buf []int32, workers []*ateapi.Worker, constraints Constraints, node string, minFidelity ateapi.SnapshotFidelity) ([]int32, ateapi.SnapshotFidelity) {
 	var bestFidelity ateapi.SnapshotFidelity
 	candidates := buf[:0]
+	runtimes := constraints.RuntimeRequirement()
 	for idx, worker := range workers {
 		if node != "" && worker.GetNodeName() != node {
 			continue
@@ -237,7 +248,7 @@ func scan(buf []int32, workers []*ateapi.Worker, constraints Constraints, node s
 		if !matchesStatic(worker, constraints) {
 			continue
 		}
-		rt, fidelity := constraints.SnapshotRuntime.BestRuntime(worker.GetStatus())
+		rt, fidelity := runtimes.BestRuntime(worker.GetStatus())
 		if fidelity < minFidelity || fidelity < bestFidelity {
 			continue
 		}
@@ -267,6 +278,7 @@ func scan(buf []int32, workers []*ateapi.Worker, constraints Constraints, node s
 // TODO(#198): check WorkerPool sizes too.
 func doesNotFit(workers []*ateapi.Worker, constraints Constraints) bool {
 	minFidelity := constraints.effectiveMinFidelity()
+	runtimes := constraints.RuntimeRequirement()
 	eligible := false
 	for _, worker := range workers {
 		// A DRAINING worker never takes actors again, so its size is
@@ -279,7 +291,7 @@ func doesNotFit(workers []*ateapi.Worker, constraints Constraints) bool {
 		if !matchesStaticAnyState(worker, constraints) {
 			continue
 		}
-		rt, fidelity := constraints.SnapshotRuntime.BestRuntime(worker.GetStatus())
+		rt, fidelity := runtimes.BestRuntime(worker.GetStatus())
 		if fidelity < minFidelity {
 			continue
 		}
@@ -354,15 +366,12 @@ func Registered(worker *ateapi.Worker) bool {
 
 // matchesStaticAnyState reports whether a registered worker satisfies the
 // non-node, non-runtime, non-capacity constraints in any state.
+// RequiredCapabilities is a runtime constraint: RuntimeRequirement checks it.
 func matchesStaticAnyState(worker *ateapi.Worker, constraints Constraints) bool {
 	if !Registered(worker) {
 		return false
 	}
-	workerClass := hardware.SandboxClass(worker.GetStatus())
-	if constraints.SandboxClass != "" && workerClass != constraints.SandboxClass {
-		return false
-	}
-	if !constraints.RequiredCapabilities.WorkerMatches(worker.GetStatus(), workerClass) {
+	if constraints.SandboxClass != "" && hardware.SandboxClass(worker.GetStatus()) != constraints.SandboxClass {
 		return false
 	}
 	set := labels.Set(worker.GetLabels())
@@ -381,7 +390,7 @@ func (s *scheduler) Applies(worker *ateapi.Worker, constraints Constraints) bool
 	if !matchesStatic(worker, constraints) {
 		return false
 	}
-	_, fidelity := constraints.SnapshotRuntime.BestRuntime(worker.GetStatus())
+	_, fidelity := constraints.RuntimeRequirement().BestRuntime(worker.GetStatus())
 	return fidelity >= constraints.effectiveMinFidelity()
 }
 
@@ -400,7 +409,7 @@ func (s *scheduler) HasRoom(worker *ateapi.Worker, constraints Constraints) bool
 // the overhead of the worker runtime it would run under there. It reports
 // false when that doesn't fit in an int64, and the actor doesn't fit on the worker.
 func Booking(worker *ateapi.Worker, constraints Constraints) (*ateapi.Resources, bool) {
-	overhead := constraints.SnapshotRuntime.WorkerRuntimeFor(worker.GetStatus()).GetActorOverhead()
+	overhead := constraints.RuntimeRequirement().WorkerRuntimeFor(worker.GetStatus()).GetActorOverhead()
 	return bookingFor(constraints.Limits, overhead)
 }
 

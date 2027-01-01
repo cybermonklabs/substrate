@@ -498,10 +498,11 @@ message Snapshot {
 // restore a snapshot. Callers must not parse or depend on token names as a
 // stable API contract.
 //
-// A worker matches when the `declared_capabilities.supported` field on its
-// WorkerSandboxClass entry for the snapshot's sandbox class contains every
-// token in `required` by exact string equality. The worker may declare
-// additional tokens.
+// A worker matches when each token in `required` is, by exact string
+// equality, in the `declared_capabilities.supported` field of its
+// WorkerSandboxClass entry for the snapshot's sandbox class or in the
+// `capabilities.supported` field of the runtime that restores the snapshot.
+// The worker may declare additional tokens.
 message SnapshotCapabilities {
   // Set of opaque capability tokens required by the snapshot's data or format.
   // When unset or empty, any worker of the snapshot's sandbox class can
@@ -3534,8 +3535,9 @@ message WorkerSandboxClass {
 // a worker's sandbox class. Callers must not parse or depend on token names
 // as a stable API contract.
 //
-// A worker matches a snapshot of this sandbox class when `supported` contains
-// every token in `Snapshot.capabilities.required` by exact string equality.
+// A worker matches a snapshot of this sandbox class when each token in
+// `Snapshot.capabilities.required` is, by exact string equality, in the
+// class's `supported` or in that of the runtime that restores the snapshot.
 // The worker may declare additional tokens.
 message WorkerCapabilities {
   // Set of opaque capability tokens this worker can restore. When unset or
@@ -3570,6 +3572,14 @@ message WorkerSandboxRuntime {
   //
   // +k8s:optional
   RuntimeOverhead actor_overhead = 2;
+
+  // Capabilities an Actor has under this runtime on top of the
+  // WorkerSandboxClass entry's declared_capabilities, such as a guest's. An
+  // Actor placed on the Worker needs each required token in one of the two
+  // lists, on the runtime it starts or restores under.
+  //
+  // +k8s:optional
+  WorkerCapabilities capabilities = 3;
 
   // (-- TODO: Add an informational SandboxConfig version name (e.g. "gvisor-2")
   // once workers report one. --)

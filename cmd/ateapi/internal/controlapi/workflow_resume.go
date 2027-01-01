@@ -420,7 +420,12 @@ func (w *ActorWorkflow) validateAssignedWorker(ctx context.Context, actorRef res
 		return nil, apierror.Aborted("actor %s has moved off worker %s since it was read", actorRef, worker.GetMetadata().GetName())
 	}
 	constraints := schedulingConstraints(actor, actorTemplate)
-	if !w.scheduler.Applies(worker, constraints) {
+	// The restore runs under the runtime the assignment records, which can
+	// differ from the one Applies checks. When the actor requires
+	// capabilities, the worker must still report that runtime with them.
+	caps := constraints.RequiredCapabilities
+	stamped := hardware.NewRequirement(actor.GetStatus().GetWorkerAssignment().GetSandboxRuntime()).Where(caps.RuntimeMatches)
+	if !w.scheduler.Applies(worker, constraints) || (!caps.Empty() && !stamped.WorkerMatches(worker.GetStatus())) {
 		slog.ErrorContext(ctx, "crashing actor because previously assigned worker is not eligible anymore")
 		// The crash releases the worker, e.g. one whose pool the actor's
 		// worker_selector no longer matches after the failed attempt.
@@ -470,7 +475,7 @@ func (w *ActorWorkflow) assignWorkerAttempt(ctx context.Context, actorRef resour
 	}()
 
 	constraints := schedulingConstraints(actor, actorTemplate)
-	snapRuntime := constraints.SnapshotRuntime
+	snapRuntime := constraints.RuntimeRequirement()
 	class = constraints.SandboxClass
 
 	placement, err := w.scheduler.Schedule(ctx, constraints)
@@ -508,7 +513,7 @@ func (w *ActorWorkflow) assignWorkerAttempt(ctx context.Context, actorRef resour
 			return nil, nil, detachTime, err
 		}
 		constraints = schedulingConstraints(actor, actorTemplate)
-		snapRuntime = constraints.SnapshotRuntime
+		snapRuntime = constraints.RuntimeRequirement()
 	}
 
 	assignment := &ateapi.ActorAssignment{

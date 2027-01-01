@@ -55,6 +55,10 @@ type MicroVMOptions struct {
 	// staged into the share.
 	ActorDirs     *ateworkerpb.ActorDirs
 	ContainerName string
+	// UserNamespace runs the container in a new user namespace in the guest,
+	// mapped by userNamespaceMappings. Each of the actor's containers gets its
+	// own namespace, all with the same mapping.
+	UserNamespace bool
 }
 
 // ShapeMicroVM repoints volume bind mounts to guest share paths, applies
@@ -62,6 +66,8 @@ type MicroVMOptions struct {
 // paths that exists in the guest, fills in kata's default resources, and lifts
 // the guest's privileged-port limit. It must run on an unshaped spec, and
 // errors on a bind it cannot place in the guest.
+//
+// With o.UserNamespace it adds a user namespace.
 func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 	for i := range spec.Mounts {
 		m := &spec.Mounts[i]
@@ -89,6 +95,11 @@ func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 
 	if spec.Linux == nil {
 		spec.Linux = &specs.Linux{}
+	}
+	if o.UserNamespace {
+		spec.Linux.Namespaces = append(spec.Linux.Namespaces, specs.LinuxNamespace{Type: specs.UserNamespace})
+		spec.Linux.UIDMappings = userNamespaceMappings()
+		spec.Linux.GIDMappings = userNamespaceMappings()
 	}
 	// gVisor has no privileged-port limit, and runsc ignores this key.
 	if spec.Linux.Sysctl == nil {

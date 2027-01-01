@@ -225,13 +225,45 @@ func TestWorkloadIDs(t *testing.T) {
 		}
 		containers = append(containers, &ateworkerpb.Container{Name: name, ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/app"}}})
 	}
-	ctrs, err := (&AteWorkerService{}).buildActorContainers("uid", dirs, containers)
+	ctrs, err := (&AteWorkerService{}).buildActorContainers("uid", dirs, containers, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := workloadIDs(ctrs)
 	if want := []string{"c_counter", "c_w"}; !slices.Equal(got, want) {
 		t.Errorf("workloadIDs() = %v, want %v", got, want)
+	}
+}
+
+// The actor's user namespace reaches each container's spec, on boot and
+// restore alike, and virtiofsd then translates IDs to match.
+func TestBuildActorContainers_UserNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		userNamespace bool
+	}{
+		{name: "default"},
+		{name: "user namespace", userNamespace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := &ateworkerpb.ActorDirs{OciBundleDir: t.TempDir()}
+			if err := os.MkdirAll(filepath.Join(ociBundlePath(dirs, "app"), "rootfs"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			containers := []*ateworkerpb.Container{{Name: "app", ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/app"}}}}
+			ctrs, err := (&AteWorkerService{}).buildActorContainers("uid", dirs, containers, tc.userNamespace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := ctrs[0].spec
+			userNS := slices.ContainsFunc(spec.Linux.Namespaces, func(ns specs.LinuxNamespace) bool { return ns.Type == specs.UserNamespace })
+			if userNS != tc.userNamespace || (len(spec.Linux.UIDMappings) > 0) != tc.userNamespace {
+				t.Errorf("namespaces %v, uid mappings %v; want a user namespace = %v", spec.Linux.Namespaces, spec.Linux.UIDMappings, tc.userNamespace)
+			}
+			if got := virtiofsdOptions(resolvedRuntime{}, "uid", nil, nil, ctrs).UserNamespace; got != tc.userNamespace {
+				t.Errorf("virtiofsdOptions().UserNamespace = %v, want %v", got, tc.userNamespace)
+			}
+		})
 	}
 }
 
