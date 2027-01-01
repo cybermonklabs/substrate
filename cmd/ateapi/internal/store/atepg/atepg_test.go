@@ -34,7 +34,7 @@ func TestList_NamesAnUndecodableRow(t *testing.T) {
 	if _, err := s.CreateActor(ctx, &ateapi.Actor{
 		Metadata: &ateapi.ResourceMetadata{Name: "a1", Atespace: "team-a"},
 		Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
-	}); err != nil {
+	}, ""); err != nil {
 		t.Fatalf("CreateActor failed: %v", err)
 	}
 	if _, err := s.CreateWorker(ctx, &ateapi.Worker{

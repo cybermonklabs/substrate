@@ -72,13 +72,18 @@ func (s *RPCService) CreateActor(ctx context.Context, req *ateapi.CreateActorReq
 	setSpanActorRefAttributes(ctx, resources.ActorRefFromActor(inActor))
 
 	// Handle the creation, including validation of the final stored object.
-	stored, err := s.impl.CreateActor(ctx, inActor)
+	stored, err := s.impl.CreateActor(ctx, inActor, req.GetOptions().GetRequestId())
 	setSpanActorAttributes(ctx, stored)
 
 	return stored, err
 }
 
-func (s *ServiceImpl) CreateActor(ctx context.Context, inActor *ateapi.Actor) (*ateapi.Actor, error) {
+func (s *ServiceImpl) CreateActor(ctx context.Context, inActor *ateapi.Actor, requestID string) (*ateapi.Actor, error) {
+	// A retry of a create that succeeded returns the actor it created.
+	if existing, err := s.actorForRequestID(ctx, inActor, requestID); existing != nil || err != nil {
+		return existing, err
+	}
+
 	// Check that the referenced ActorTemplate exists.
 	// FIXME: This is not atomic and it is not a guarantee that the template
 	// will still exist later.  Checking it here produces a nice error UX, but
@@ -157,9 +162,13 @@ func (s *ServiceImpl) CreateActor(ctx context.Context, inActor *ateapi.Actor) (*
 	}
 
 	// Save the data in the storage layer.
-	stored, err := s.store.CreateActor(ctx, outActor)
+	stored, err := s.store.CreateActor(ctx, outActor, requestID)
 	if err != nil {
 		if errors.Is(err, store.ErrAlreadyExists) {
+			// The retry may have raced the create it repeats.
+			if existing, getErr := s.actorForRequestID(ctx, inActor, requestID); existing != nil || getErr != nil {
+				return existing, getErr
+			}
 			return nil, apierror.AlreadyExists("Actor %s already exists", name).WithCause(err)
 		}
 		if errors.Is(err, store.ErrFailedPrecondition) {
@@ -173,6 +182,27 @@ func (s *ServiceImpl) CreateActor(ctx context.Context, inActor *ateapi.Actor) (*
 	logActorStateChanged(ctx, stored, ateattr.OperationCreate)
 
 	return stored, nil
+}
+
+// actorForRequestID returns the actor a create with requestID stored under
+// inActor's atespace and name, or nil if requestID is empty or there is none.
+func (s *ServiceImpl) actorForRequestID(ctx context.Context, inActor *ateapi.Actor, requestID string) (*ateapi.Actor, error) {
+	if requestID == "" {
+		return nil, nil
+	}
+	existing, err := s.store.GetActorByRequestID(ctx, resources.ActorRefFromActor(inActor), requestID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("while getting actor by request ID: %w", err)
+	}
+	return existing, nil
+}
+
+// Pass-through.
+func (s *ServiceImpl) GetActorByRequestID(ctx context.Context, actorRef resources.ActorRef, requestID string) (*ateapi.Actor, error) {
+	return s.store.GetActorByRequestID(ctx, actorRef, requestID)
 }
 
 // resolveTagSource resolves a CreateActor request's source tag

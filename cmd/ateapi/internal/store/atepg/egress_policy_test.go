@@ -30,7 +30,7 @@ func TestUpdateEgressPolicy_DiscardsMetadataEdits(t *testing.T) {
 			if _, err := s.CreateActor(t.Context(), &ateapi.Actor{
 				Metadata: &ateapi.ResourceMetadata{Atespace: ref.Atespace, Name: ref.Name},
 				Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
-			}); err != nil {
+			}, ""); err != nil {
 				t.Fatalf("CreateActor failed: %v", err)
 			}
 			created, err := s.CreateEgressPolicy(t.Context(), ref, &ateapi.EgressPolicy{

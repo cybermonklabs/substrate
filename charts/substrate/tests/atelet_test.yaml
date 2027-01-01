@@ -89,6 +89,12 @@ tests:
         key: cloud.google.com/compute-class
         operator: Exists
         effect: NoSchedule
+  - contains:
+      path: spec.template.spec.tolerations
+      content:
+        key: sandbox.gke.io/runtime
+        operator: Exists
+        effect: NoSchedule
 - it: schedules atelet on every node by default
   template: atelet.yaml
   documentSelector:

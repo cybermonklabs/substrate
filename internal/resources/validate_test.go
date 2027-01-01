@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -73,6 +74,30 @@ func TestToAPIErrorEmpty(t *testing.T) {
 		if err := ToAPIError(tc.errs); err != nil {
 			t.Errorf("%s: ToAPIError = %v, want nil", tc.name, err)
 		}
+	}
+}
+
+// Validation can return thousands of errors, such as one per hostname of an
+// egress policy. The message lists each distinct error once, as the errors'
+// aggregate does, and building it must not copy the text so far for each
+// error.
+func TestValidationMessageManyErrors(t *testing.T) {
+	var errs field.ErrorList
+	var want []string
+	for i := range 4000 {
+		e := field.Invalid(field.NewPath("hostnames").Index(i), "bad_host", "must be a DNS hostname")
+		errs = append(errs, e, e)
+		want = append(want, e.Error())
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got := validationMessage(errs)
+	runtime.ReadMemStats(&after)
+	if w := "[" + strings.Join(want, ", ") + "]"; got != w {
+		t.Errorf("validationMessage = %.100q..., want %.100q...", got, w)
+	}
+	if alloc, limit := after.TotalAlloc-before.TotalAlloc, uint64(50*len(got)); alloc > limit {
+		t.Errorf("validationMessage of %d errors (%d bytes) allocated %d bytes, want at most %d", len(errs), len(got), alloc, limit)
 	}
 }
 
