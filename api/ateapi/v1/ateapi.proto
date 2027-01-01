@@ -2599,6 +2599,11 @@ message CreateActorRequest {
   //
   // +k8s:required
   Actor actor = 1;
+
+  // Optional per-create controls.
+  //
+  // +k8s:optional
+  CreateOptions options = 2;
 }
 
 // Request to update mutable fields on an existing Actor.
@@ -3141,6 +3146,20 @@ message DeleteExternalVolumeReferencePolicyRequest {
   //
   // +k8s:optional
   DeleteOptions options = 3;
+}
+
+// CreateOptions are the optional controls a Create request may carry.
+message CreateOptions {
+  // A lowercase UUID the client picks to identify this create. If a resource
+  // with the same `atespace` and `name` exists and was created with this
+  // `request_id`, the create returns that resource as it is now, so a retry
+  // after a lost response succeeds. Otherwise the create runs as usual. The ID
+  // is kept with the resource, so once the resource is deleted, a retry
+  // creates a new one. Empty skips the check.
+  //
+  // +k8s:optional
+  // +k8s:format=k8s-uuid
+  string request_id = 1;
 }
 
 // DeleteOptions are the optional guards a Delete request may carry.

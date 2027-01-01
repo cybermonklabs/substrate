@@ -773,7 +773,8 @@ Registers a new logical actor in the system.
     *   `actor`: `Actor` — the actor to create. Its `metadata` carries the atespace and name (name must be a DNS-1123 label); the `actor_template` ref (atespace + name) selects the `ActorTemplate`.
     *   `actor.source_tag`: (Optional) `ObjectRef` of a `Tag` to seed the actor from. The tag must be taken under the same `ActorTemplate`, must not be marked for deletion, and must be either in the actor's own atespace or `PUBLISHED`. Nothing is copied: the new actor's `status.snapshots` points at the tag's snapshot, under the tag's prefix, until its own first suspend.
     *   `actor.worker_selector`: (Optional) Per-actor `WorkerSelector` merged with the template's `worker_selector` at resume time (actor keys override template keys).
-*   **Response:** the initialized `Actor`.
+    *   `options.request_id`: (Optional) A lowercase UUID the client picks for this create. If an actor with the same atespace and name exists and was created with this `request_id`, `CreateActor` returns that actor as it is now, so a retry after a lost response succeeds. Otherwise the create runs as usual. The ID is kept with the actor, so once the actor is deleted, a retry creates a new one.
+*   **Response:** the initialized `Actor`, or the existing one for a create that matches its `options.request_id`.
 
 #### `UpdateActor`
 Replaces the mutable fields of an existing actor with the ones in the request (`kubectl ate update actor`).
